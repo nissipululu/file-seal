@@ -2,7 +2,7 @@
 
 ## 0.5.0
 
-A copy that lost its seal can now be recognised, the Mac has an app, and nothing stops working because time passed.
+A copy that lost its seal can now often be recognised, the Mac has an app, and the company's list renews itself while the person who set it up signs in on IT's computer at least once in 30 days.
 
 Before this version all checking stopped 30 days after IT last published the list of withdrawn certificates, and a department could not renew its certificate after a year. If you run 0.4, do two things on the computer that holds the authority: update it, then run `sonsetseal authority autostart --install`.
 
