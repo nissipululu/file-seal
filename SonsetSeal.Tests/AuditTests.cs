@@ -277,7 +277,7 @@ static class AuditTests
             if (record != null) SonsetSeal.Content.RecordStore.Keep(store, record, false);
             var policy = TrustPolicy.FromFolder(c.It.Trust, now); var plain = SonsetSeal.Content.ContentMatch.Find(letter, store, policy, now); File.WriteAllText(W("Letter 2.txt"), File.ReadAllText(letter).Replace("2400", "2900")); var other2 = SonsetSeal.Content.ContentMatch.Find(W("Letter 2.txt"), store, policy, now);
             Expect("678 the file taken out of its ZIP is recognised by its content, and a changed one is found out", record != null && plain.Code == "MATCH" && other2.Code == "DIFFERENT", $"{why} {plain.Code} {other2.Code}");
-            Expect("679 nothing is left behind in the temporary folder", Directory.GetDirectories(Path.GetTempPath(), "sonsetseal-????????????????????????????????").Length == 0);
+            Expect("679 nothing is left behind in the temporary folder", Directory.GetDirectories(Path.GetTempPath(), "sonsetseal-*").All(d => !Guid.TryParseExact(Path.GetFileName(d)["sonsetseal-".Length..], "N", out _)));   // not by "?": it also matches the shorter name of the folder these tests run in
 
             // A name that only sealed files have, on a file without a seal, in a watched folder.
             var watched = Path.Combine(top, "carrier", "watched"); Directory.CreateDirectory(watched); var settings = Path.Combine(CheckBox(h), "settings.json"); var set = (JsonObject)JsonNode.Parse(File.ReadAllText(settings))!; set["also_watch"] = new JsonArray(watched); File.WriteAllText(settings, set.ToJsonString());
