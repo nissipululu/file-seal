@@ -40,23 +40,35 @@ public static partial class Boxes
 
     private static string FileSig(FileInfo f) => $"{f.Length}:{f.LastWriteTimeUtc.Ticks}";
 
-    /// <summary>Changes whenever the company's authority or its list of withdrawn certificates changes, so files judged earlier are looked at again.</summary>
+    /// <summary>
+    /// Changes whenever the company's authority or the names on its list of withdrawn certificates change, so files judged earlier are looked at again.
+    /// The list is signed afresh every day with nobody added. That alone changes nothing here, or every sealed file would be read again every day.
+    /// </summary>
     private static string TrustGeneration(string? trustFolder)
     {
         if (trustFolder == null) return "";
         try
         {
+            string caPath = Path.Combine(trustFolder, "ca.pem"), listPath = Path.Combine(trustFolder, "revoked.json");
             using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
-            foreach (var name in new[] { "ca.pem", "revoked.json" })
+            if (File.Exists(caPath)) hash.AppendData(File.ReadAllBytes(caPath));
+            hash.AppendData([0]);
+            if (File.Exists(listPath))
             {
-                var path = Path.Combine(trustFolder, name);
-                if (File.Exists(path)) hash.AppendData(File.ReadAllBytes(path));
-                hash.AppendData([0]);
+                var text = File.ReadAllText(listPath);
+                string withdrawn;
+                try { withdrawn = string.Join("|", RevocationList.Entries(text).Select(e => e.Serial + (e.Kept == null ? "" : ":" + e.Kept + (File.Exists(Authority.KeptIn(trustFolder, e.Kept)) ? "+" : ""))).Order(StringComparer.Ordinal)); }
+                catch (Exception e) when (e is System.Text.Json.JsonException or InvalidCastException or NullReferenceException or FormatException or ArgumentException or InvalidOperationException) { withdrawn = "unreadable " + text; }
+                hash.AppendData(Encoding.UTF8.GetBytes(withdrawn));
             }
+            hash.AppendData([0]);
             return Convert.ToHexString(hash.GetHashAndReset())[..16];
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
     }
+
+    /// <summary>For a file that could not be confirmed it also counts whether the list could be used, so it is looked at again when a list that ran out is renewed.</summary>
+    private static string Usable(string gen, TrustPolicy? trust) => gen + "|" + (trust == null ? "none" : trust.Problem ?? "good");
 
     private static Dictionary<string, SeenFile> LoadSeen(string root)
     {
@@ -118,7 +130,7 @@ public static partial class Boxes
                 if (IsUnder(file, root)) continue;
                 // A name that says "still downloading" is believed only while the file is still changing. A tampered sealed file cannot hide in
                 // plain sight by being called ~Invoice.pdf or .part: once it has sat still it is looked at like any other.
-                if (IsPartial(Path.GetFileName(file)) && StillChanging(file, now)) continue;
+                if (Unfinished(file, now)) continue;
                 present.Add(file);
             }
         }
@@ -137,7 +149,7 @@ public static partial class Boxes
             {
                 // Nothing to do unless the company's list moved on (a signer may have been withdrawn) or a retry is due.
                 if (previous!.State == "noseal") continue;
-                if (previous.State is "verified" or "unconfirmed") { if (previous.Gen == gen) continue; }
+                if (previous.State is "verified" or "unconfirmed") { if (previous.Gen == (previous.State == "verified" ? gen : Usable(gen, trust()))) continue; }
                 else if (!Due(previous, now)) continue;
             }
 
@@ -158,7 +170,14 @@ public static partial class Boxes
                 if (changed || previous!.State != "unreadable") Warn(root, tally, $"I could not read {name}, so it was not checked. Do not open it.", $"UNREADABLE  {shown}");
                 continue;
             }
-            if (carries == false) { seen[file] = new SeenFile(sig, "noseal", "", ""); continue; }
+            if (carries == false)
+            {
+                // Taking a seal off leaves an ordinary file, and ordinary files are none of this box's business. But a name this program gives only to sealed files is worth a word.
+                if (changed && Path.GetFileName(file).Contains(".sealed", StringComparison.OrdinalIgnoreCase))
+                    Warn(root, tally, $"{name} is named like a sealed file but carries no seal. Nothing is known about it, so ask the sender for the sealed file.", $"NO SEAL  {shown}  its name says it was sealed");
+                seen[file] = new SeenFile(sig, "noseal", "", "");
+                continue;
+            }
 
             var policy = trust();
             if (policy == null)
@@ -180,7 +199,7 @@ public static partial class Boxes
                     }
                     break;
                 case "CANNOT_CONFIRM":
-                    seen[file] = new SeenFile(sig, "unconfirmed", gen, "");
+                    seen[file] = new SeenFile(sig, "unconfirmed", Usable(gen, policy), "");
                     if (previous == null || previous.Sig != sig || previous.State != "unconfirmed")
                         Warn(root, tally, $"Cannot confirm {name}. {Display.Safe(result.Reason)} Do not open it until it can be checked.", $"CANNOT CONFIRM  {shown}  {Display.Safe(result.Reason)}");
                     break;

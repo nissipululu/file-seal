@@ -40,8 +40,12 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: global.json
+      - name: Build the reader for pictures and PDF files beside the tests
+        run: |
+          dotnet build SonsetSeal.Tests -c Release
+          swiftc -O -target arm64-apple-macos13.0 SonsetSeal.Reader.Mac/main.swift -module-name SonsetSealReader -o SonsetSeal.Tests/bin/Release/net10.0/sonsetseal-reader
       - name: Run the attack tests
-        run: dotnet run --project SonsetSeal.Tests -c Release
+        run: dotnet run --no-build --project SonsetSeal.Tests -c Release
         env:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
           SONSETSEAL_NOTIFY: "off"

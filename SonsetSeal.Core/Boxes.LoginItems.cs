@@ -52,7 +52,7 @@ public static partial class Boxes
     private static string ShortHash(string text) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..8].ToLowerInvariant();
 
-    private static string Pretty(string group) => group == "seal-box" ? "The seal box" : "The check box";
+    private static string Pretty(string group) => group switch { "seal-box" => "The seal box", AuthorityGroup => "The authority helper", _ => "The check box" };
 
     private static string LoginItemsFolder()
     {
@@ -71,13 +71,16 @@ public static partial class Boxes
     internal static (string Label, string Path) LoginItemTarget(string group, string folder, bool windows)
     {
         folder = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
-        string slug;
-        try { slug = Names.Slug(Path.GetFileName(folder)); } catch (SealException) { slug = "box"; }
+        var slug = Names.PlainSlug(Path.GetFileName(folder)) is { Length: > 0 } name ? name : "box";   // the code after it tells folders apart
         var code = ShortHash(folder);
         if (windows) return ($"Sonset {group} {slug} {code}", Path.Combine(LoginItemsFolder(), $"Sonset {group} {slug} {code}.vbs"));
         var label = $"ca.sonset.sealtool.{group}.{slug}.{code}";
         return (label, Path.Combine(LoginItemsFolder(), label + ".plist"));
     }
+
+    /// <summary>How to start this program again. Installed it is one file. Built from source it can run as "dotnet sonsetseal.dll", and then that file has to be named too, or only dotnet would start.</summary>
+    internal static (string Exe, string[] First) ThisProgram(string? path, string folder) =>
+        path == null ? throw new SealException("I cannot tell where this program lives.") : Content.ContentReader.FindSelf(path, folder) is { First.Length: > 0 } self ? self : (path, []);
 
     /// <summary>The start at login file for one box on this computer, and where it belongs.</summary>
     public static LoginItem LoginItemFor(string group, string folder, string homeRoot) => LoginItemFor(group, folder, homeRoot, OperatingSystem.IsWindows());
@@ -85,12 +88,12 @@ public static partial class Boxes
     internal static LoginItem LoginItemFor(string group, string folder, string homeRoot, bool windows)
     {
         folder = Path.GetFullPath(folder);
-        var exe = Environment.ProcessPath ?? throw new SealException("I cannot tell where this program lives.");
+        var (exe, first) = ThisProgram(Environment.ProcessPath, AppContext.BaseDirectory);
         var (label, path) = LoginItemTarget(group, folder, windows);
         // A Mac restarts a box that stops, because the login item says so. Windows has no such setting for a Startup file, so there the
         // login item starts a supervisor that does it (see Supervise).
-        if (windows) return new LoginItem(label, path, WindowsStartupScript(exe, SupervisorArguments(group, folder, homeRoot, path)));
-        return new LoginItem(label, path, MacLaunchAgent(label, exe, BoxArguments(group, folder, homeRoot), Path.Combine(folder, "launchd.log")));
+        if (windows) return new LoginItem(label, path, WindowsStartupScript(exe, [.. first, .. SupervisorArguments(group, folder, homeRoot, path)]));
+        return new LoginItem(label, path, MacLaunchAgent(label, exe, [.. first, .. BoxArguments(group, folder, homeRoot)], Path.Combine(folder, "launchd.log")));
     }
 
     private static string CurrentUid()
@@ -197,7 +200,8 @@ public static partial class Boxes
         return RemoveLoginItem(label, path, Pretty(group), folder);
     }
 
-    /// <summary>Every login item of ours that belongs to this home folder, whichever box folder it was made for (older ones included).</summary>
+    /// <summary>Every login item of a box that belongs to this home folder, whichever box folder it was made for (older ones included). The authority helper is
+    /// not a box: it is never among them, so nothing that takes boxes away can stop it.</summary>
     public static List<(string Label, string Path)> LoginItemsFor(string homeRoot)
     {
         var found = new List<(string, string)>();
@@ -207,6 +211,7 @@ public static partial class Boxes
         var windows = OperatingSystem.IsWindows();
         foreach (var file in Directory.GetFiles(dir, windows ? "Sonset *.vbs" : "ca.sonset.sealtool.*.plist").OrderBy(f => f, StringComparer.Ordinal))
         {
+            if (Path.GetFileName(file).StartsWith(windows ? $"Sonset {AuthorityGroup} " : $"ca.sonset.sealtool.{AuthorityGroup}.", StringComparison.Ordinal)) continue;
             try
             {
                 var text = File.ReadAllText(file);

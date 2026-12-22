@@ -71,10 +71,14 @@ public static class Names
 
     public static string CleanStrict(string? text, string what)
     {
-        text ??= "";
+        text = NameLetters.Join(text ?? "");   // the same name, however its accents were typed
         if (text.Length is < 1 or > 64) throw new SealException($"The {what} must be 1 to 64 characters.");
         var problem = $"The {what} can only use letters, numbers, punctuation and single spaces, with no hidden or invisible characters.";
         if (text != text.Trim() || text.Contains("  ", StringComparison.Ordinal)) throw new SealException(problem);
+        // A Greek or Cyrillic letter inside an English word is how one name is made to look like another. Whole words in any alphabet are fine.
+        foreach (var word in Regex.Split(text, "[^\\p{L}\\p{M}]+"))
+            if (word.Any(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '\u00C0' and <= '\u024F')) && word.Any(c => c is >= '\u0370' and <= '\u052F'))
+                throw new SealException($"The {what} mixes letters of two alphabets in one word ({Display.Safe(word)}), which can make it look like another name. Type it again in one alphabet.");
         var marks = 0;
         var previous = ' ';
         foreach (var rune in text.EnumerateRunes())
@@ -99,12 +103,27 @@ public static class Names
         return text;
     }
 
+    /// <summary>
+    /// The file and folder name for a department, the same on every computer. A plain name (English letters, digits, single spaces) reads as itself:
+    /// marketing-department. Any other name also carries a code made from the whole name, so R&amp;D and R D never share a file, and a name in any alphabet
+    /// has one. The low line before the code never occurs in a plain name's file, so the two kinds cannot meet either. Capitals make no difference.
+    /// </summary>
     public static string Slug(string text)
     {
-        var slug = Regex.Replace(text.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
-        if (slug.Length == 0) throw new SealException("That name has no letters or numbers in it.");
-        return slug;
+        text = NameLetters.Join(text);
+        var plain = PlainSlug(text);
+        if (Regex.IsMatch(text, "^[A-Za-z0-9]+( [A-Za-z0-9]+)*\\z") && !Regex.IsMatch(plain, "^(con|prn|aux|nul|com[0-9]|lpt[0-9])\\z")) return plain;
+        return plain + "_" + Crypto.Sha256Hex(Encoding.UTF8.GetBytes(text.ToUpperInvariant()))[..16].ToLowerInvariant();
     }
+
+    /// <summary>True when two names are the same department: capitals make no difference, nor does the way an accent was typed.</summary>
+    public static bool Same(string? a, string? b) => a != null && b != null && string.Equals(NameLetters.Join(a), NameLetters.Join(b), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The file name program versions before 0.5 gave a department, when it differs from today's. Null when it is the same, or when they refused the name.</summary>
+    public static string? OlderSlug(string text) => PlainSlug(text) is { Length: > 0 } older && older != Slug(text) ? older : null;
+
+    /// <summary>Only the English letters and digits of a text, with hyphens between. Different names can give the same one, and some give nothing.</summary>
+    internal static string PlainSlug(string text) => Regex.Replace(text.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
 
     public static (string? Common, string? Organisation) Parts(X500DistinguishedName dn)
     {
@@ -197,17 +216,17 @@ internal static class Files
     /// Reads a small file that other people can write (the company share). A link, a named pipe, a file that is too big and one that does not open
     /// in time are all refused with an IOException, so nothing in a shared folder can redirect the read, hang it or fill the memory.
     /// </summary>
-    public static byte[] ReadSmall(string path)
+    public static byte[] ReadSmall(string path, int most = (int)MaxSharedFile, TimeSpan? patience = null)
     {
         if (IsLink(path)) throw new IOException($"{Display.Safe(Path.GetFileName(path))} is a link, not a file.");
         var done = RunWithin(path, () =>
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (!fs.CanSeek || fs.Length > MaxSharedFile) throw new IOException($"{Display.Safe(Path.GetFileName(path))} is not an ordinary small file.");
+            if (!fs.CanSeek || fs.Length > most) throw new IOException($"{Display.Safe(Path.GetFileName(path))} is not an ordinary small file.");
             var bytes = new byte[fs.Length];
             fs.ReadExactly(bytes);
             return bytes;
-        }, out var read);
+        }, out var read, patience);
         return done ? read! : throw new IOException($"{Display.Safe(Path.GetFileName(path))} did not open in time.");
     }
 
@@ -228,7 +247,7 @@ internal static class Files
     /// not tried again meanwhile; when the call does end, the path is forgotten and tried afresh (a slow open is not a permanent verdict). Errors the work
     /// throws come out unchanged.
     /// </summary>
-    internal static bool RunWithin<T>(string path, Func<T> work, out T? result)
+    internal static bool RunWithin<T>(string path, Func<T> work, out T? result, TimeSpan? patience = null)
     {
         result = default;
         lock (StuckLock)
@@ -239,13 +258,45 @@ internal static class Files
         var task = Task.Run(work);
         try
         {
-            if (task.Wait(OpenTimeout)) { result = task.Result; return true; }
+            if (task.Wait(patience ?? OpenTimeout)) { result = task.Result; return true; }
         }
         catch (AggregateException e) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException!).Throw(); }
         lock (StuckLock) Stuck[path] = task;
         // If the call ever ends holding something that must be closed, close it.
         task.ContinueWith(t => { if (t.Status == TaskStatus.RanToCompletion && t.Result is IDisposable d) d.Dispose(); }, TaskScheduler.Default);
         return false;
+    }
+
+    /// <summary>How long one copy of the program waits for another that is changing the same thing. Tests shorten it.</summary>
+    internal static TimeSpan LockPatience = TimeSpan.FromSeconds(20);
+    [ThreadStatic] private static HashSet<string>? _locksHeld;
+
+    /// <summary>
+    /// Reads something, changes it and writes it back while no other copy of this program does the same. Without it, a list that is renewed by itself in
+    /// the same moment as a person withdraws a department could be written from what was read before, and the withdrawal would be lost.
+    /// The lock file stays where it is. The lock itself goes away with the program, even if the program is killed.
+    /// </summary>
+    internal static T Locked<T>(string lockPath, string busy, Func<T> work)
+    {
+        var path = Path.GetFullPath(lockPath);
+        var held = _locksHeld ??= new(StringComparer.Ordinal);
+        if (held.Contains(path)) return work();
+        var since = System.Diagnostics.Stopwatch.GetTimestamp();
+        FileStream? stream = null;
+        while (stream == null)
+        {
+            try { stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException e) when (e is not (DirectoryNotFoundException or PathTooLongException))
+            {
+                if (System.Diagnostics.Stopwatch.GetElapsedTime(since) > LockPatience) throw new SealException(busy);
+                Thread.Sleep(50);
+            }
+        }
+        using (stream)
+        {
+            held.Add(path);
+            try { return work(); } finally { held.Remove(path); }
+        }
     }
 
     /// <summary>

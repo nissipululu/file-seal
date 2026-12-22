@@ -17,8 +17,14 @@ public static partial class Boxes
         if (mode == "off" || report.Notes is not { Count: > 0 } notes) return null;
         var chosen = mode == "problems" ? notes.Where(n => n.Alert).ToList() : notes.ToList();
         if (chosen.Count == 0) return null;
-        var (title, message) = Notify.Summary(chosen);
-        return send(title, message);
+        string? why = null;
+        foreach (var batch in chosen.Where(n => n.Alone).Select(n => new List<BoxNote> { n }).Append(chosen.Where(n => !n.Alone).ToList()).Where(b => b.Count > 0))
+        {
+            var (title, message) = Notify.Summary(batch);
+            var failed = send(title, message);
+            if (string.IsNullOrEmpty(why)) why = failed;
+        }
+        return why;
     }
 
     /// <summary>Runs a pass every couple of seconds until asked to stop, and gives one short message per batch.</summary>

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
+using SonsetSeal.Content;
 
 namespace SonsetSeal;
 
@@ -141,6 +142,8 @@ public static partial class Boxes
             var localList = Path.Combine(local, "revoked.json");
             if (File.Exists(localList) && RevocationList.NumberOf(listText) is { } incoming && RevocationList.NumberOf(File.ReadAllText(localList)) is { } have && incoming < have)
                 return Report(root, "older-list|" + incoming, $"the list on the share (number {incoming}) is older than the one this computer has (number {have})");
+            if (!Authority.CopyKept(listText, sha => Authority.KeptIn(Path.Combine(share, "Trust"), sha), sha => Authority.KeptIn(local, sha)))
+                Report(root, "kept|" + Crypto.Sha256Hex(listBytes), "the list of earlier files that stay good could not be read from the share yet, so those files cannot be confirmed");
             foreach (var (bytes, to) in new[] { (caBytes, Path.Combine(local, "ca.pem")), (listBytes, localList) })
                 if (!File.Exists(to) || !File.ReadAllBytes(to).AsSpan().SequenceEqual(bytes)) Files.WriteAtomic(to, bytes);
             if (firstUse)
@@ -158,6 +161,24 @@ public static partial class Boxes
         }
     }
 
+    private static TrustPolicy LoadTrust(Home home, JsonObject settings, DateTimeOffset now) =>
+        TrustPolicy.FromFolder(Get(settings, "trust")!, now, settings["pin_roots"]?.AsArray().Select(p => p!.GetValue<string>()).ToList() ?? [], home.SeenLists);
+
+    /// <summary>Who this computer's check box trusts right now, from the copy it keeps. Nothing is fetched.</summary>
+    internal static TrustPolicy TrustHere(Home home, string folder, DateTimeOffset now) => LoadTrust(home, CheckSettings(folder), now);
+
+    /// <summary>The same, after the company's newest lists and content records were fetched from the share, for a check a person asks for.</summary>
+    internal static TrustPolicy TrustNow(Home home, string folder, DateTimeOffset now)
+    {
+        SyncTrust(folder);
+        var settings = CheckSettings(folder);
+        var trust = LoadTrust(home, settings, now);
+        if (Get(settings, "trust_share") is { } share) RecordStore.Fetch(home, share, trust, now, TimeSpan.Zero);
+        return trust;
+    }
+
+    private static JsonObject CheckSettings(string folder) => ReadSettings(Path.GetFullPath(folder)) ?? throw new SealException("The settings of the Check box on this computer cannot be read. Set the computer up again.");
+
     /// <summary>
     /// One pass over "Incoming", then over the other watched folders. If the check cannot run, nothing moves.
     /// scanWatched false skips the watched folders (the loop looks at them less often than at Incoming, since they can be large).
@@ -173,7 +194,7 @@ public static partial class Boxes
         var incoming = Path.Combine(root, "Incoming");
         Directory.CreateDirectory(incoming);
         RecoverWorking(root);
-        var files = Files.Walk(incoming).OrderBy(f => f, StringComparer.Ordinal).Where(f => !IsTemporary(Path.GetFileName(f))).ToList();
+        var files = Files.Walk(incoming).OrderBy(f => f, StringComparer.Ordinal).Where(f => !IsLitter(f) && !Unfinished(f, now)).ToList();
         var watched = WatchedFolders(settings);
 
         // What the company's lists looked like when this pass began. Read before the trust is loaded, so a file is never remembered as judged
@@ -184,17 +205,27 @@ public static partial class Boxes
         string? trustProblem = null;
         try
         {
-            var pins = settings["pin_roots"]?.AsArray().Select(p => p!.GetValue<string>()).ToList() ?? [];
-            trust = TrustPolicy.FromFolder(Get(settings, "trust")!, now, pins, home.SeenLists);
+            trust = LoadTrust(home, settings, now);
         }
         catch (SealException e) { trustProblem = e.Message; }
+        var judged = Usable(gen, trust);
+        // The company's content records come along: soon when a file is waiting to be looked at, now and then otherwise.
+        if (trust != null && Get(settings, "trust_share") is { } recordShare)
+            RecordStore.Fetch(home, recordShare, trust, now, files.Count > 0 ? RecordStore.Often : RecordStore.Seldom);
 
         var notes = new List<BoxNote>();
         if (shareProblem != null && WarnOnce($"share-note|{root}|{shareProblem}"))
             notes.Add(new($"The company's trust could not be updated: {Display.Safe(shareProblem)}.", true));
+        // A list that ran out stops every check here, and nobody at the issuing department would see it. So it is said in time, and on the day itself.
+        var listNews = trustProblem != null ? null : trust?.Problem != null ? trust.Problem + " Until it is renewed, no file can be confirmed." : trust?.Warning;
+        if (listNews != null && WarnOnce($"list|{root}|{listNews}"))
+        {
+            Log(root, $"LIST  {Display.Safe(listNews)}");
+            notes.Add(new(Display.Safe(trust!.Problem ?? trust.Warning!), true));
+        }
         int handled = 0, problems = 0, waiting = 0;
         Status(root, trustProblem != null ? "The check cannot run, so nothing was moved. " + trustProblem
-            : "Working. Files that arrive in 'Incoming' are checked within a few seconds. Open only what is in 'Verified'." +
+            : (listNews == null ? "" : listNews + "\n") + "Working. Files that arrive in 'Incoming' are checked within a few seconds. Open only what is in 'Verified'." +
               (watched.Count > 0 ? " Also watching " + string.Join(", ", watched) + ". Files there that carry a seal are checked; other files are left alone." : ""));
 
         if (files.Count > 0)
@@ -233,11 +264,11 @@ public static partial class Boxes
                             continue;
                         }
                         var signature = FileSig(new FileInfo(file));
-                        if (Unconfirmed.TryGetValue(file, out var earlier) && earlier == (signature, gen)) { waiting++; continue; }
+                        if (Unconfirmed.TryGetValue(file, out var earlier) && earlier == (signature, judged)) { waiting++; continue; }
                         var carries = Checker.CarriesSeal(file);
                         if (carries == null)
                         {
-                            Unconfirmed[file] = (signature, gen);
+                            Unconfirmed[file] = (signature, judged);
                             waiting++;
                             if (WarnOnce($"unreadable|{file}"))
                             {
@@ -248,9 +279,16 @@ public static partial class Boxes
                         }
                         if (carries == false)
                         {
-                            Reject(file, root, "Incoming", "Rejected", "Do not open this file. This file carries no seal.");
+                            var target = Reject(file, root, "Incoming", "Rejected", "Do not open this file. This file carries no seal.");
                             Log(root, $"REJECTED  {relative}  This file carries no seal.");
-                            notes.Add(new($"Do not open {shortName}. This file carries no seal.", true));
+                            // Now that it is out of Incoming: is it a copy of something the company sealed? Only the note changes, never where the file goes.
+                            var finding = LookUp(root, home, target, trust, now);
+                            if (finding != null)
+                            {
+                                WriteWhy(target, "Do not open this file. This file carries no seal.\n\n" + ContentMatch.Render(finding));
+                                Log(root, $"CONTENT   {relative}  {finding.Code}");
+                            }
+                            notes.Add(new($"Do not open {shortName}. This file carries no seal.{(finding is { Known: true } ? " " + finding.Headline : "")}", true));
                             problems++;
                             continue;
                         }
@@ -265,7 +303,7 @@ public static partial class Boxes
                             // The file is not at fault. It goes back, and is looked at again when it changes or the company's lists do.
                             var backAt = GiveBack(held, heldFolder, file);
                             held = null;
-                            Unconfirmed[backAt] = (FileSig(new FileInfo(backAt)), gen);
+                            Unconfirmed[backAt] = (FileSig(new FileInfo(backAt)), judged);
                             waiting++;
                             if (WarnOnce($"unconfirmed|{file}|{result.Reason}"))
                             {
@@ -284,8 +322,10 @@ public static partial class Boxes
                         }
                         else
                         {
-                            Settle(held, heldFolder, file, root, "Rejected", $"Do not open this file. {result.Reason}");
+                            var finding = result.Status == "CHANGED" ? LookUp(root, home, held, trust, now) : null;
+                            Settle(held, heldFolder, file, root, "Rejected", $"Do not open this file. {result.Reason}" + (finding == null ? "" : "\n\n" + ContentMatch.Render(finding)));
                             held = null;
+                            if (finding != null) Log(root, $"CONTENT   {relative}  {finding.Code}");
                             Log(root, $"REJECTED  {relative}  {Display.Safe(result.Reason)}");
                             notes.Add(new($"Do not open {shortName}. {Display.Safe(result.Reason)}", true));
                             problems++;

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.0
+
+A copy that lost its seal can now be recognised, the Mac has an app, and nothing stops working because time passed.
+
+Before this version all checking stopped 30 days after IT last published the list of withdrawn certificates, and a department could not renew its certificate after a year. If you run 0.4, do two things on the computer that holds the authority: update it, then run `sonsetseal authority autostart --install`.
+
+- The authority helper (`authority autostart --install`) signs a fresh list of withdrawn certificates every day while the person who set it up is signed in, and puts it in the company share. `authority run --once` does one look, for a scheduler. Checking computers warn when a list is in the last third of its life.
+- A department's computer asks for a new certificate by itself in the last 30 days, with a new key. IT approves it by the key fingerprint, as before. The old key seals until the new certificate is in, and nothing is withdrawn, so files sealed before stay good.
+- `department renew` does the same by hand for a company without a share.
+- When a certificate has run out, files wait in `Drop here`. They used to go to `Problems`.
+- `authority approve` and `authority sign` accept a second certificate for a department only in the last 30 days of the first one.
+- `authority publish` and `authority revoke` keep the length the list already had. They used to go back to 30 days.
+- Two commands that change the authority at the same moment now wait for each other, so a withdrawal can't be lost. An authority restored from an old backup takes in the withdrawals it finds in the share.
+- Nothing is written to the place of a share that isn't connected.
+
+- A lost computer no longer spoils a department's earlier files. Each department leaves the fingerprints of its seals in the share, signed. IT's helper writes down when it first saw each one, and `authority revoke --name NAME --lost-on DAY` keeps those from before that day good. Checking computers on 0.4 don't know about this and refuse all of them, which is the safe side.
+- `authority backup` and `authority restore`: an encrypted copy of the authority with a recovery code, for the day IT's own computer is lost.
+- Plain text, CSV, HTML, JSON, XML and other files that a seal would damage are now sealed inside a ZIP (`Report.csv.sealed.zip`). A sealed `.txt` used to show the seal's code at its end. 0.4 checks these ZIP files too.
+- Department and company names in any alphabet work. Two names that look alike to the program, such as "R&D" and "R D", no longer overwrite each other's request.
+- Files such as `README.txt`, or names that begin with a dot or `~`, are no longer passed over without a word in `Drop here` and `Incoming`.
+- Update IT's computer first. An IT computer on 0.4 can't find the request of an updated department whose name isn't written in plain English letters.
+- A department that chose its own place for the boxes (`--box-folder`) runs its setup command once more after updating, so the Mac app finds them.
+
+- Content records: sealing leaves a small signed description of the content in the company share. A file with no seal, or a broken one, is compared with them, and the check says what matches and what is different. A match is never a pass. `--records off` leaves them out.
+- File Seal, a Mac app to check and seal by dropping files, join a company with the line IT sends, and try everything in a practice company first.
+- A plain `check FILE` on a department's computer now trusts what its own Check box trusts, so it needs no `--trust`.
+- The Mac package installs the app in Applications. The `sonsetseal` command is a link to the program inside it.
+- The note for IT is now called `FOR_IT.txt`.
+- Built with the .NET 10.0.16 runtime, which carries Microsoft's security fixes since 0.4.1.
+- A login item made by a program started as `dotnet sonsetseal.dll` now starts the program. It used to start only `dotnet`.
+- The tests no longer write anything into the real home folder.
+- Not run on Windows yet. Pictures and PDF files are compared on a Mac only.
+
 ## 0.4.1
 
 A small release on top of 0.4.0. A box that stops on Windows now starts again by itself, and the automated checks pass on Windows.

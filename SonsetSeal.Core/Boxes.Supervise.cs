@@ -113,7 +113,7 @@ public static partial class Boxes
 
     internal static (string Exe, IReadOnlyList<string> Arguments) WorkerFor(string group, string folder, string homeRoot) =>
         WorkerStarter != null ? WorkerStarter(group, folder, homeRoot)
-            : (Environment.ProcessPath ?? throw new SealException("I cannot tell where this program lives."), BoxArguments(group, folder, homeRoot));
+            : ThisProgram(Environment.ProcessPath, AppContext.BaseDirectory) is var (exe, first) ? (exe, [.. first, .. BoxArguments(group, folder, homeRoot)]) : default;
 
     /// <summary>
     /// Takes the lock that makes this the only supervisor of a box. Setup run again stops the old supervisor a moment before the new one starts,

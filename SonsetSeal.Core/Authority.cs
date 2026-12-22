@@ -28,14 +28,25 @@ public sealed class Home(string path)
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".sonsetseal");
 }
 
-public sealed record RevokedEntry(string Serial, string Name, DateTimeOffset RevokedAt, string Reason)
+/// <param name="LostOn">Set when IT named the day the computer was lost: what the authority had on record before then stays good.</param>
+/// <param name="Kept">The fingerprint of the list of those seals (see Authority.Seals). A program that does not know this field refuses everything the signer sealed, which is the safe side.</param>
+public sealed record RevokedEntry(string Serial, string Name, DateTimeOffset RevokedAt, string Reason, DateTimeOffset? LostOn = null, string? Kept = null)
 {
-    public JsonObject ToJson() => new() { ["serial"] = Serial, ["name"] = Name, ["revoked_at"] = Time.Iso(RevokedAt), ["reason"] = Reason };
+    public JsonObject ToJson()
+    {
+        var o = new JsonObject { ["serial"] = Serial, ["name"] = Name, ["revoked_at"] = Time.Iso(RevokedAt), ["reason"] = Reason };
+        if (LostOn is { } day) o["lost_on"] = Time.Iso(day);
+        if (Kept != null) o["kept_sha256"] = Kept;
+        return o;
+    }
 
     public static RevokedEntry FromJson(JsonNode? item)
     {
         var o = item!.AsObject();
-        return new(Crypto.NormSerial((string)o["serial"]!), (string)o["name"]!, Time.ParseIso((string)o["revoked_at"]!), (string)o["reason"]!);
+        // It becomes a file name, so it is a fingerprint or the whole list is refused.
+        if (o["kept_sha256"] is { } k && !SealNotes.IdRule.IsMatch((string)k!)) throw new FormatException();
+        return new(Crypto.NormSerial((string)o["serial"]!), (string)o["name"]!, Time.ParseIso((string)o["revoked_at"]!), (string)o["reason"]!,
+            o["lost_on"] is { } day ? Time.ParseIso((string)day!) : null, (string?)o["kept_sha256"]);
     }
 }
 
@@ -68,6 +79,16 @@ public static class RevocationList
         }
         catch (Exception e) when (e is JsonException or InvalidCastException or NullReferenceException or FormatException or ArgumentException or InvalidOperationException) { return false; }
     }
+
+    /// <summary>The day a list was signed and the day it runs out. Only for a list whose signature was checked.</summary>
+    internal static (DateTimeOffset From, DateTimeOffset Until) Dates(string json)
+    {
+        var o = (JsonObject)JsonNode.Parse(json)!;
+        return (Time.ParseIso((string)o["issued_at"]!), Time.ParseIso((string)o["next_update"]!));
+    }
+
+    /// <summary>Who is on a list. Only for a list whose signature was checked.</summary>
+    internal static List<RevokedEntry> Entries(string json) => JsonNode.Parse(json)!["revoked"]!.AsArray().Select(RevokedEntry.FromJson).ToList();
 
     /// <summary>The number written into a list, or null when it cannot be read.</summary>
     internal static int? NumberOf(string json)
@@ -108,11 +129,28 @@ public static class RevocationList
 /// The company's own certificate authority, run by its issuing department. Sonset builds this system and
 /// holds nothing: no keys, no certificates, no files. A department sends only a request, never its key.
 /// </summary>
-public static class Authority
+public static partial class Authority
 {
     private const string EmailProtection = "1.3.6.1.5.5.7.3.4";
     private const string DocumentSigning = "1.3.6.1.5.5.7.3.36";
     public const int MaxDays = 1095;
+    public const int UsualListDays = 30;
+
+    /// <summary>A certificate can be renewed in its last thirty days (the last third of a shorter one). Before that a second one for the same name is refused.</summary>
+    public static DateTimeOffset RenewableFrom(DateTimeOffset notBefore, DateTimeOffset notAfter)
+    {
+        var third = (notAfter - notBefore) / 3;
+        return notAfter - (third < TimeSpan.FromDays(30) ? third : TimeSpan.FromDays(30));
+    }
+
+    private static T InTurn<T>(Home h, Func<T> work) =>
+        Files.Locked(Path.Combine(h.Authority, "authority.lock"), "Another copy of this program is working with the authority right now. Try again in a moment.", work);
+
+    /// <summary>Stops with a plain message when this computer has no authority.</summary>
+    public static void Need(Home h) => NeedCa(h);
+
+    /// <summary>True when the company share has exactly the list this computer has, or when there is no share to have it.</summary>
+    public static bool ShareHasNewest(Home h) => ShareOf(h) is not { } share || ShareIsCurrent(h, share);
 
     private static void NeedCa(Home h)
     {
@@ -150,7 +188,8 @@ public static class Authority
                $"  Secret key, never share it, never email it: {h.CaKey}\n" +
                $"  Public certificate:                         {h.CaPem}\n" +
                $"  Fingerprint to pin on checking computers:   {Crypto.Sha256Hex(cert)}\n" +
-               $"  Trust folder for the checking computers:    {h.Trust}";
+               $"  Trust folder for the checking computers:    {h.Trust}\n" +
+               "  Once your departments are approved, make a copy for the day this computer breaks: sonsetseal authority backup --to FOLDER (on a USB stick, say)";
     }
 
     public static List<RevokedEntry> ReadRevoked(Home h)
@@ -165,26 +204,144 @@ public static class Authority
         { throw new SealException($"The list of withdrawn certificates in {Display.Safe(h.RevokedList)} cannot be read. Restore it from a backup before publishing again."); }
     }
 
-    private static int NextListNumber(Home h)
+    /// <summary>How many days this authority's lists last: what the newest one was made with, so a list that renews itself keeps the length IT chose.</summary>
+    public static int ListDays(Home h)
     {
-        if (!File.Exists(h.RevokedList)) return 1;
-        var doc = (JsonObject)JsonNode.Parse(File.ReadAllText(h.RevokedList))!;
-        return (doc["number"] is { } n ? (int)n : 0) + 1;
+        if (!File.Exists(h.RevokedList)) return UsualListDays;
+        try
+        {
+            var (from, until) = RevocationList.Dates(File.ReadAllText(h.RevokedList));
+            return Math.Clamp((int)Math.Round((until - from).TotalDays), 1, 36500);
+        }
+        catch (Exception e) when (e is JsonException or InvalidCastException or NullReferenceException or FormatException or ArgumentException or InvalidOperationException) { return UsualListDays; }
     }
+
+    /// <summary>The list in the company share, if this authority signed it. Anybody else's is as good as none.</summary>
+    private static string? ListInShare(string share, X509Certificate2 ca)
+    {
+        try
+        {
+            var path = Path.Combine(share, "Trust", "revoked.json");
+            return Files.RunWithin(share, () => File.Exists(path) ? Files.ReadSmallText(path) : null, out var text) && text != null && RevocationList.SignedBy(text, ca) ? text : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// Every withdrawal this authority knows of, here and in the company share. When both know one, the newer list says from which day it holds, so a computer
+    /// that was left behind never signs an older, wider day again. Two lists with the same number come from two computers: then the stricter day counts.
+    /// </summary>
+    private static List<RevokedEntry> KnownRevoked(Home h)
+    {
+        var ours = ReadRevoked(h);
+        using var ca = X509Certificate2.CreateFromPem(File.ReadAllText(h.CaPem));
+        if (ShareOf(h) is not { } share || ListInShare(share, ca) is not { } published || RevocationList.NumberOf(published) is not { } ahead) return ours;
+        var number = File.Exists(h.RevokedList) ? RevocationList.NumberOf(File.ReadAllText(h.RevokedList)) ?? 0 : 0;
+        if (ahead < number) return ours;
+        var theirs = RevocationList.Entries(published);
+        return [.. ours.Select(o => theirs.Find(t => t.Serial == o.Serial) is not { } t ? o : ahead > number ? t : Stricter(o, t)), .. theirs.Where(t => ours.All(o => o.Serial != t.Serial))];
+    }
+
+    private static RevokedEntry Stricter(RevokedEntry a, RevokedEntry b) => a.LostOn == null ? a : b.LostOn == null || b.LostOn < a.LostOn ? b : a;
 
     public static JsonObject Publish(Home h, DateTimeOffset now, int listDays, List<RevokedEntry>? entries)
     {
-        var (ca, key) = LoadCa(h);
-        using var _ = ca;
-        using var __ = key;
-        entries ??= ReadRevoked(h);
-        var list = RevocationList.Create(key, Crypto.NormSerial(ca.SerialNumber), now, listDays, entries, NextListNumber(h));
-        Files.SaveJson(h.RevokedList, list);
+        NeedCa(h);
+        return InTurn(h, () =>
+        {
+            var (ca, key) = LoadCa(h);
+            using var _ = ca;
+            using var __ = key;
+            var all = entries ?? KnownRevoked(h);
+            var number = File.Exists(h.RevokedList) ? RevocationList.NumberOf(File.ReadAllText(h.RevokedList)) ?? 0 : 0;
+            // An authority put back from an old backup knows less than the list it published before. Every checking computer refuses a lower number, and a
+            // withdrawal must never be forgotten, so what its own newer list in the share says is taken in first. The same number counts too: two copies of one
+            // authority that were both cut off from the share can each have signed one.
+            if (ShareOf(h) is { } share && ListInShare(share, ca) is { } published && RevocationList.NumberOf(published) is { } ahead && ahead >= number)
+            {
+                number = ahead;
+                var known = all.Select(e => e.Serial).ToHashSet();
+                all = [.. all, .. RevocationList.Entries(published).Where(e => !known.Contains(e.Serial))];
+            }
+            var list = RevocationList.Create(key, Crypto.NormSerial(ca.SerialNumber), now, listDays, all, number + 1);
+            Files.SaveJson(h.RevokedList, list);
+            SaveTrustHere(h);
+            CopyTrustToShare(h);
+            return list;
+        });
+    }
+
+    private static void SaveTrustHere(Home h)
+    {
         Directory.CreateDirectory(h.Trust);
-        File.Copy(h.CaPem, Path.Combine(h.Trust, "ca.pem"), true);
-        File.Copy(h.RevokedList, Path.Combine(h.Trust, "revoked.json"), true);
-        CopyTrustToShare(h);
-        return list;
+        Files.WriteAtomic(Path.Combine(h.Trust, "ca.pem"), File.ReadAllBytes(h.CaPem));
+        var list = File.ReadAllText(h.RevokedList);
+        // An authority put back from a copy can be missing a list of kept seals that the share still has.
+        if (ShareOf(h) is { } share) CopyKept(list, sha => KeptIn(Path.Combine(share, "Trust"), sha), sha => Path.Combine(KeptDir(h), sha + ".txt"));
+        CopyKept(list, sha => Path.Combine(KeptDir(h), sha + ".txt"), sha => KeptIn(h.Trust, sha));
+        Files.WriteAtomic(Path.Combine(h.Trust, "revoked.json"), File.ReadAllBytes(h.RevokedList));
+    }
+
+    /// <summary>
+    /// What the list looks like after a look at it: how long it is good, whether the company share has exactly this one (null when there is no share), and
+    /// whether it is dated later than this computer's clock, which means one of the two is wrong.
+    /// </summary>
+    public sealed record ListState(int Number, DateTimeOffset Until, bool Renewed, bool? InShare, string? Problem, bool FromTheFuture);
+
+    /// <summary>
+    /// Keeps the company's list from running out. A list is signed again when it is a day old (sooner for a list that lasts only days), and a share that
+    /// does not hold the newest one, because it could not be reached earlier, gets it. The list says exactly what it said before: nobody is added or removed.
+    /// </summary>
+    /// <remarks>A list dated later than now is never replaced here. Either this computer's clock is behind, and a list signed with that date would be out of date
+    /// on arrival and stop every check in the company, or the last one was signed while the clock was ahead. Only a person can tell which, with 'authority publish'.</remarks>
+    public static ListState KeepListFresh(Home h, DateTimeOffset now)
+    {
+        NeedCa(h);
+        return InTurn(h, () =>
+        {
+            using var ca = X509Certificate2.CreateFromPem(File.ReadAllText(h.CaPem));
+            var share = ShareOf(h);
+            var text = File.Exists(h.RevokedList) ? File.ReadAllText(h.RevokedList) : null;
+            if (text != null && !RevocationList.SignedBy(text, ca))
+                throw new SealException("The list of withdrawn certificates on this computer was not signed by this authority, so it was not renewed. Restore the authority folder from a backup.");
+            bool due = true, future = false;
+            if (text != null)
+            {
+                // The share can hold a newer list than this computer when the authority was put back from a backup or runs on two computers. A list that leaves
+                // nobody out is taken over as it is: signing again instead would make two computers outdo each other for ever.
+                var missing = false;
+                if (share != null && ListInShare(share, ca) is { } published && published != text && RevocationList.NumberOf(published) >= (RevocationList.NumberOf(text) ?? 0))
+                {
+                    var theirs = RevocationList.Entries(published); var newer = RevocationList.NumberOf(published) > (RevocationList.NumberOf(text) ?? 0);
+                    missing = !ReadRevoked(h).All(e => theirs.Find(t => t.Serial == e.Serial) is { } t && (newer || t.LostOn == e.LostOn));
+                    if (!missing) { Files.WriteAtomic(h.RevokedList, text = published); SaveTrustHere(h); }
+                }
+                var (from, until) = RevocationList.Dates(text);
+                var every = (until - from) / 4 < TimeSpan.FromDays(1) ? (until - from) / 4 : TimeSpan.FromDays(1);
+                future = from > now + TimeSpan.FromMinutes(5);
+                due = !future && (missing || now - from >= every);
+            }
+            string? problem = null;
+            try
+            {
+                if (due) Publish(h, now, ListDays(h), null);
+                else if (share != null && !ShareIsCurrent(h, share)) CopyTrustToShare(h);
+            }
+            catch (SealException e) when (share != null) { problem = e.Message; }
+            var newest = File.ReadAllText(h.RevokedList);
+            return new ListState(RevocationList.NumberOf(newest) ?? 0, RevocationList.Dates(newest).Until, due, share == null ? null : problem == null, problem, future);
+        });
+    }
+
+    private static bool ShareIsCurrent(Home h, string share)
+    {
+        try
+        {
+            var list = File.ReadAllText(h.RevokedList);
+            return Files.RunWithin(share, () => RevocationList.Entries(list).All(e => e.Kept == null || File.Exists(KeptIn(Path.Combine(share, "Trust"), e.Kept)) || !File.Exists(KeptIn(h.Trust, e.Kept))) && new[] { ("ca.pem", h.CaPem), ("revoked.json", h.RevokedList) }.All(f =>
+                File.Exists(Path.Combine(share, "Trust", f.Item1)) && Files.ReadSmall(Path.Combine(share, "Trust", f.Item1)).AsSpan().SequenceEqual(File.ReadAllBytes(f.Item2))), out var same) && same;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>The company share this authority publishes to. Stops with a plain message if there is no authority or no share yet.</summary>
@@ -200,17 +357,26 @@ public static class Authority
     private static void CopyTrustToShare(Home h)
     {
         if (ShareOf(h) is not { } share) return;
+        byte[] authority = File.ReadAllBytes(h.CaPem), list = File.ReadAllBytes(h.RevokedList);
         try
         {
-            Directory.CreateDirectory(Path.Combine(share, "Trust"));
-            Files.WriteAtomic(Path.Combine(share, "Trust", "ca.pem"), File.ReadAllBytes(h.CaPem));
-            Files.WriteAtomic(Path.Combine(share, "Trust", "revoked.json"), File.ReadAllBytes(h.RevokedList));
+            // A network folder that does not answer is given up on, so it cannot hold up a withdrawal that is being made on this computer.
+            if (!Files.RunWithin(share, () =>
+                {
+                    // Never made here: when the share is not connected, its path can be an empty place on this computer, and a folder made there would look like the share.
+                    if (!Directory.Exists(Path.Combine(share, "Trust"))) throw new IOException("its folder Trust is not there. Connect the share, or run 'authority share-setup' again if the folder was deleted");
+                    Files.WriteAtomic(Path.Combine(share, "Trust", "ca.pem"), authority);
+                    // What stays good goes in before the list that names it, so no computer finds a list that names something not there yet.
+                    CopyKept(Encoding.UTF8.GetString(list), sha => KeptIn(h.Trust, sha), sha => KeptIn(Path.Combine(share, "Trust"), sha));
+                    Files.WriteAtomic(Path.Combine(share, "Trust", "revoked.json"), list);
+                    return true;
+                }, out _, TimeSpan.FromSeconds(20))) throw new IOException("it did not answer in time");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // A withdrawal that did not reach the share has not reached the checking computers, so this is an error, not a warning.
             throw new SealException($"The trust folder here is up to date, but the company share could not be updated ({Display.Safe(e.Message)}). " +
-                "Checking computers will not hear of this change until you run 'authority publish' with the share reachable.");
+                "Checking computers will not hear of this change until the share can be reached and 'authority publish' or the authority helper has run.");
         }
     }
 
@@ -222,13 +388,13 @@ public static class Authority
         // Everyone who can open the share could read the secret key if it were in or under it.
         if (Files.IsUnder(Files.Resolve(h.Authority), Files.Resolve(root)) || Files.IsUnder(Files.Resolve(root), Files.Resolve(h.Authority)))
             throw new SealException($"The company share cannot hold the authority's secret key, and {Display.Safe(h.Authority)} is in or around it. Pick a share folder somewhere else.");
-        foreach (var sub in new[] { "Requests", "Certificates", "Trust" }) Directory.CreateDirectory(Path.Combine(root, sub));
+        foreach (var sub in new[] { "Requests", Path.Combine("Requests", "Seals"), "Certificates", "Trust" }) Directory.CreateDirectory(Path.Combine(root, sub));
         File.WriteAllText(h.ShareFile, root);
         CopyTrustToShare(h);
         using var ca = X509Certificate2.CreateFromPem(File.ReadAllText(h.CaPem));
         File.WriteAllText(Path.Combine(root, "README.txt"),
             "Company share for the file seal.\n\n" +
-            "Requests      departments leave their certificate requests here (nothing secret in them).\n" +
+            "Requests      departments leave their certificate requests here (nothing secret in them). In Seals they note the fingerprints of what they sealed.\n" +
             "Certificates  the issuing department leaves each approved department's certificate here (public).\n" +
             "Trust         the company's authority certificate and its list of withdrawn certificates. Updated on every publish.\n\n" +
             $"Authority fingerprint (SHA 256): {Crypto.Sha256Hex(ca)}\n" +
@@ -240,15 +406,19 @@ public static class Authority
                $"    sonsetseal setup --share \"{root}\" --department \"NAME\" --pin-root {fingerprint}\n" +
                "  The pin means a department trusts only your authority, even if someone else can write into the share.\n" +
                "  Who may write where: departments need to write only into Requests. Make Trust and Certificates writable by the issuing department alone, or a withdrawal can be held back.\n" +
-               "  Each department's setup prints a key fingerprint. Approve with: authority approve --name NAME --key KEY";
+               "  Each department's setup prints a key fingerprint. Approve with: authority approve --name NAME --key KEY\n" +
+               $"  One more step on this computer: sonsetseal authority autostart --install{(h.Root == new Home(Home.DefaultPath()).Root ? "" : $" --home \"{h.Root}\"")}\n" +
+               $"  It signs a fresh list every day by itself. Without it, every check in the company stops {ListDays(h)} days after the last time somebody publishes one.";
     }
 
     /// <summary>The requests waiting in the share, for the issuing department to look at.</summary>
-    public static IEnumerable<string> Inbox(Home h)
+    public static IEnumerable<string> Inbox(Home h, DateTimeOffset? on = null)
     {
         var share = RequireShare(h);
         var files = Directory.Exists(Path.Combine(share, "Requests")) ? Directory.GetFiles(Path.Combine(share, "Requests"), "*.csr.pem").OrderBy(f => f, StringComparer.Ordinal).ToList() : [];
         if (files.Count == 0) yield return "No requests are waiting.";
+        var now = on ?? Time.Now();
+        var working = Working(h, now).ToLookup(c => c.Name, StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
         {
             string line;
@@ -256,7 +426,9 @@ public static class Authority
             {
                 var request = CertificateRequest.LoadSigningRequest(DecodeRequest(Files.ReadSmall(file)), HashAlgorithmName.SHA256);
                 var (cn, _) = Names.Parts(request.SubjectName);
-                line = $"WAITING  {Display.Safe(cn),-32} key {Crypto.GroupedFingerprint(Crypto.KeySha256Hex(request.PublicKey))}   ({Display.Safe(Path.GetFileName(file))})";
+                var before = cn == null ? null : working[NameLetters.Join(cn)].MaxBy(c => c.Until);
+                line = $"{(before == null ? "WAITING" : "RENEWAL")}  {Display.Safe(cn),-32} key {Crypto.GroupedFingerprint(Crypto.KeySha256Hex(request.PublicKey))}   ({Display.Safe(Path.GetFileName(file))})" +
+                       (before == null ? "" : $"   its certificate is good until {Time.Day(before.Until)}" + (now < RenewableFrom(before.From, before.Until) ? $", and can be renewed from {Time.Day(RenewableFrom(before.From, before.Until))}" : ""));
             }
             catch (Exception e) when (e is CryptographicException or System.Formats.Asn1.AsnContentException or ArgumentException or SealException or IOException or UnauthorizedAccessException)
             { line = $"UNREADABLE  {Display.Safe(Path.GetFileName(file))}"; }
@@ -269,11 +441,13 @@ public static class Authority
     /// The person types the department's name and the key fingerprint the department's own setup printed and told them. Anyone who can write
     /// to the share could swap the request for one holding their own key, so the key, not just the name, has to match what the department said.
     /// </summary>
-    public static string Approve(Home h, string name, string key, int days, DateTimeOffset now)
+    public static string Approve(Home h, string name, string key, int days, DateTimeOffset now) { NeedCa(h); return InTurn(h, () => ApproveNow(h, name, key, days, now)); }
+
+    private static string ApproveNow(Home h, string name, string key, int days, DateTimeOffset now)
     {
         var share = RequireShare(h);
         var typed = Names.CleanStrict(name, "department name");
-        var requestFile = Path.Combine(share, "Requests", Names.Slug(typed) + ".csr.pem");
+        var requestFile = RequestFile(share, typed);
         byte[] requestBytes;
         try { requestBytes = Files.ReadSmall(requestFile); }
         catch (FileNotFoundException) { throw new SealException($"No request from '{Display.Safe(typed)}' is waiting. 'authority inbox' shows what is."); }
@@ -291,6 +465,8 @@ public static class Authority
         {
             Directory.CreateDirectory(Path.Combine(share, "Certificates"));
             Files.WriteAtomic(Path.Combine(share, "Certificates", Names.Slug(typed) + ".pem"), File.ReadAllBytes(issued));
+            // A department whose program is older asked under its older file name and looks for the answer there.
+            if (Path.GetFileName(requestFile) != Names.Slug(typed) + ".csr.pem") Files.WriteAtomic(Path.Combine(share, "Certificates", Names.OlderSlug(typed) + ".pem"), File.ReadAllBytes(issued));
             Directory.CreateDirectory(Path.Combine(share, "Requests", "handled"));
             File.Move(requestFile, Path.Combine(share, "Requests", "handled", Names.Slug(typed) + "-" + Time.Iso(now).Replace(":", "") + ".csr.pem"), true);
         }
@@ -299,7 +475,36 @@ public static class Authority
             throw new SealException($"The certificate was issued ({Display.Safe(issued)}) but could not be put in the company share ({Display.Safe(e.Message)}). " +
                 "Run the same approve command again when the share can be reached, and it will be put there.");
         }
-        return $"Approved '{typed}'. Its certificate is in the share. The department's computer installs it by itself within a few seconds.";
+        return $"Approved '{typed}'. Its certificate is in the share. The department's computer installs it by itself within a minute." +
+               (Working(h, now).Count(c => string.Equals(c.Name, typed, StringComparison.OrdinalIgnoreCase)) > 1 ? " This was a renewal: files it sealed before stay good." : "");
+    }
+
+    /// <summary>Where a department's request waits. A program from before 0.5 can have left it under an older name, which counts only when the request in it carries this very name.</summary>
+    private static string RequestFile(string share, string name)
+    {
+        string At(string slug) => Path.Combine(share, "Requests", slug + ".csr.pem");
+        if (File.Exists(At(Names.Slug(name))) || Names.OlderSlug(name) is not { } older || !File.Exists(At(older))) return At(Names.Slug(name));
+        try { return Names.Parts(CertificateRequest.LoadSigningRequest(DecodeRequest(Files.ReadSmall(At(older))), HashAlgorithmName.SHA256).SubjectName).Common is { } inside && NameLetters.Join(inside) == name ? At(older) : At(Names.Slug(name)); }
+        catch (Exception e) when (e is CryptographicException or System.Formats.Asn1.AsnContentException or ArgumentException or SealException or IOException or UnauthorizedAccessException) { return At(Names.Slug(name)); }
+    }
+
+    internal sealed record Issued(string Name, string Serial, DateTimeOffset From, DateTimeOffset Until);
+
+    /// <summary>The certificates that work today: not withdrawn and not run out.</summary>
+    internal static List<Issued> Working(Home h, DateTimeOffset now)
+    {
+        var revoked = ReadRevoked(h).Select(r => r.Serial).ToHashSet();
+        return ((JsonArray)Files.LoadJson(h.IssuedList, new JsonArray())).Select(i => i!.AsObject())
+            .Select(o => new Issued(NameLetters.Join((string)o["name"]!), (string)o["serial"]!, Time.ParseIso((string)(o["not_before"] ?? o["issued_at"])!), Time.ParseIso((string)o["not_after"]!)))
+            .Where(c => !revoked.Contains(c.Serial) && c.Until > now).ToList();
+    }
+
+    /// <summary>The departments whose certificate can be renewed now and has not been, and whether their request is already in the share.</summary>
+    internal static List<(Issued Certificate, bool Asked)> Renewable(Home h, DateTimeOffset now)
+    {
+        var due = Working(h, now).GroupBy(c => c.Name, StringComparer.OrdinalIgnoreCase).Select(g => g.MaxBy(c => c.Until)!).Where(c => now >= RenewableFrom(c.From, c.Until)).ToList();
+        if (due.Count == 0 || ShareOf(h) is not { } share) return due.Select(c => (c, false)).ToList();
+        return Files.RunWithin(share, () => due.Select(c => (c, File.Exists(RequestFile(share, c.Name)))).ToList(), out var asked) ? asked! : due.Select(c => (c, false)).ToList();
     }
 
     /// <summary>A working certificate this authority already issued for this key and name, if its file is still there.</summary>
@@ -309,7 +514,7 @@ public static class Authority
         foreach (var item in (JsonArray)Files.LoadJson(h.IssuedList, new JsonArray()))
         {
             var o = item!.AsObject();
-            if (o["key_sha256"] is { } known && (string)known! == keyHash && string.Equals((string)o["name"]!, name, StringComparison.OrdinalIgnoreCase)
+            if (o["key_sha256"] is { } known && (string)known! == keyHash && Names.Same((string)o["name"]!, name)
                 && !revoked.Contains((string)o["serial"]!) && Time.ParseIso((string)o["not_after"]!) > now && File.Exists((string)o["file"]!))
                 return (string)o["file"]!;
         }
@@ -370,6 +575,9 @@ public static class Authority
     /// </summary>
     /// <param name="expectedKey">The fingerprint of the key the department says it sent. The command line always requires it; the tests that build departments directly may leave it out.</param>
     public static string SignRequest(Home h, byte[] requestFile, string expectedName, int days, DateTimeOffset now, string? expectedKey = null)
+    { NeedCa(h); return InTurn(h, () => SignRequestNow(h, requestFile, expectedName, days, now, expectedKey)); }
+
+    private static string SignRequestNow(Home h, byte[] requestFile, string expectedName, int days, DateTimeOffset now, string? expectedKey)
     {
         var (ca, caKey) = LoadCa(h);
         using var _ = ca;
@@ -384,7 +592,7 @@ public static class Authority
         var typed = Names.CleanStrict(expectedName, "department name you typed");
         if (!string.Equals(name, typed, StringComparison.Ordinal))
             throw new SealException($"The request is for '{Display.Safe(name)}' but you said '{Display.Safe(typed)}'. Check that the request really came from that department before signing.");
-        if (string.Equals(name, Names.Parts(ca.SubjectName).Common, StringComparison.OrdinalIgnoreCase))
+        if (Names.Same(name, Names.Parts(ca.SubjectName).Common))
             throw new SealException("That is the issuing department's own name. A department cannot take it.");
         if (expectedKey != null) RequireKey(request.PublicKey, expectedKey);
         CheckRequestedKey(request.PublicKey);
@@ -398,9 +606,12 @@ public static class Authority
             var o = item!.AsObject();
             if (o["key_sha256"] is { } known && (string)known! == keyHash)
                 throw new SealException("This key has been certified before. A department needs a fresh key: remove the department and ask again.");
-            if (string.Equals((string)o["name"]!, name, StringComparison.OrdinalIgnoreCase)
-                && !revoked.Contains((string)o["serial"]!) && Time.ParseIso((string)o["not_after"]!) > now)
-                throw new SealException($"'{name}' already has a working certificate. Withdraw it first if its computer was lost.");
+            // A second certificate for a department is refused, except as its renewal: a fresh key, asked for in the last days of the one it has.
+            var until = Time.ParseIso((string)o["not_after"]!);
+            var renewable = RenewableFrom(Time.ParseIso((string)(o["not_before"] ?? o["issued_at"])!), until);
+            if (Names.Same((string)o["name"]!, name)
+                && !revoked.Contains((string)o["serial"]!) && until > now && now < renewable)
+                throw new SealException($"'{name}' already has a working certificate, good until {Time.Day(until)}. It can be renewed from {Time.Day(renewable)}. Withdraw it first if its computer was lost.");
         }
 
         var org = Names.Parts(ca.SubjectName).Organisation;
@@ -430,37 +641,85 @@ public static class Authority
     }
 
     /// <summary>Withdraws every working certificate of a department (or one by serial). A lost computer is an emergency, so no certificate is left out.</summary>
-    public static string Revoke(Home h, string? name, string? serial, string? reason, int listDays, DateTimeOffset now)
+    /// <param name="lostOn">The first moment the computer may have been in the wrong hands. Seals the authority had on record before then stay good. Can also be given later, for a department that was withdrawn in a hurry.</param>
+    public static string Revoke(Home h, string? name, string? serial, string? reason, int listDays, DateTimeOffset now, DateTimeOffset? lostOn = null)
+    { NeedCa(h); return InTurn(h, () => RevokeNow(h, name, serial, reason, listDays, now, lostOn)); }
+
+    private static string RevokeNow(Home h, string? name, string? serial, string? reason, int listDays, DateTimeOffset now, DateTimeOffset? lostOn)
     {
-        NeedCa(h);
+        if (lostOn > now) throw new SealException($"{Time.Full(lostOn.Value)} has not come yet. Give the first moment the computer may have been in the wrong hands.");
         if (serial == null && name == null) throw new SealException("Say who to withdraw with --name or --serial.");
         var issued = (JsonArray)Files.LoadJson(h.IssuedList, new JsonArray());
         var matches = issued.Select(i => i!.AsObject()).Where(o =>
             serial != null ? (string)o["serial"]! == Crypto.NormSerial(serial)
-            : string.Equals((string)o["name"]!, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            : Names.Same((string)o["name"]!, name)).ToList();
         if (matches.Count == 0) throw new SealException("I found nobody by that description.");
-        var entries = ReadRevoked(h);
+        var entries = KnownRevoked(h);
         var live = matches.Where(o => entries.All(e => e.Serial != (string)o["serial"]!)).ToList();
-        if (live.Count == 0) throw new SealException($"'{(string)matches[0]["name"]!}' is already withdrawn.");
+        var who = (string)matches[0]["name"]!; var kept = 0;
+        RevokedEntry From(RevokedEntry e)
+        {
+            if (lostOn == null) return e;
+            var (sha, count) = KeepBefore(h, e.Serial, lostOn.Value); kept += count;
+            return e with { LostOn = lostOn, Kept = sha };
+        }
+        string Kept() => kept == 0 ? $"Nothing it sealed was on record here before {Time.Full(lostOn!.Value)}, so every file it sealed now fails the check." : $"{kept:N0} of its seals {(kept == 1 ? "was" : "were")} on record here before {Time.Full(lostOn!.Value)}. Those files stay good. Everything else it sealed now fails the check.";
+        if (live.Count == 0)
+        {
+            if (lostOn == null) throw new SealException($"'{who}' is already withdrawn.");
+            entries = entries.Select(e => matches.Any(o => (string)o["serial"]! == e.Serial) ? From(e) : e).ToList();
+            Publish(h, now, listDays, entries);
+            return $"'{who}' stays withdrawn, now from {Time.Full(lostOn.Value)}. {Kept()}\n" +
+                   $"  A file that was already moved to Rejected can be put back into Incoming, and is checked again.\nCopy {h.Trust} to every checking computer.";
+        }
         var text = string.IsNullOrWhiteSpace(reason) ? "withdrawn by the authority" : reason.Trim();
         if (text.Length > 200) text = text[..200];
         foreach (var target in live)
-            entries.Add(new RevokedEntry((string)target["serial"]!, (string)target["name"]!, now, text));
+            entries.Add(From(new RevokedEntry((string)target["serial"]!, (string)target["name"]!, now, text)));
         Publish(h, now, listDays, entries);
-        return $"Withdrew {live.Count} certificate{(live.Count == 1 ? "" : "s")} of '{(string)live[0]["name"]!}'. Files they sealed will now fail the check.\nCopy {h.Trust} to every checking computer.";
+        return $"Withdrew {live.Count} certificate{(live.Count == 1 ? "" : "s")} of '{(string)live[0]["name"]!}'. {(lostOn != null ? Kept() : "Files they sealed will now fail the check." + (live.Any(o => SealsOf(h, (string)o["serial"]!).Count > 0) ? "\n  If you know the day the computer was lost, what it sealed before can stay good: run this again with --lost-on DAY" : ""))}\nCopy {h.Trust} to every checking computer.";
     }
 
     public static IEnumerable<string> List(Home h, DateTimeOffset now)
     {
         NeedCa(h);
-        var revoked = ReadRevoked(h).Select(r => r.Serial).ToHashSet();
+        var gone = ReadRevoked(h); var revoked = gone.Select(r => r.Serial).ToHashSet();
         var issued = (JsonArray)Files.LoadJson(h.IssuedList, new JsonArray());
         if (issued.Count == 0) yield return "No certificates issued yet.";
+        var newest = Working(h, now).GroupBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.MaxBy(c => c.Until)!, StringComparer.OrdinalIgnoreCase);
         foreach (var item in issued)
         {
             var o = item!.AsObject();
             var status = revoked.Contains((string)o["serial"]!) ? "WITHDRAWN" : Time.ParseIso((string)o["not_after"]!) < now ? "EXPIRED" : "ACTIVE";
-            yield return $"{status,-10}{Display.Safe((string)o["name"]!),-28}good until {Time.Day(Time.ParseIso((string)o["not_after"]!))}   serial {(string)o["serial"]!}";
+            var remark = gone.FirstOrDefault(r => r.Serial == (string)o["serial"]!) is { LostOn: { } lost } ? $"   from {Time.Full(lost)}" : "";
+            if (status == "ACTIVE" && newest.TryGetValue(NameLetters.Join((string)o["name"]!), out var latest))
+            {
+                if (latest.Serial != (string)o["serial"]!) status = "RENEWED";
+                else if (now >= RenewableFrom(latest.From, latest.Until)) remark = "   RUNS OUT SOON, renew it";
+            }
+            yield return $"{status,-10}{Display.Safe((string)o["name"]!),-28}good until {Time.Day(Time.ParseIso((string)o["not_after"]!))}   serial {(string)o["serial"]!}{remark}";
         }
+        yield return SealsLine(h);
+        yield return CopyLine(h, issued.Count);
+        yield return ListLine(h, now);
+    }
+
+    private static string ListLine(Home h, DateTimeOffset now)
+    {
+        if (!File.Exists(h.RevokedList)) return "There is no list of withdrawn certificates yet. Run 'authority publish'.";
+        try
+        {
+            var (from, until) = RevocationList.Dates(File.ReadAllText(h.RevokedList));
+            // A login item alone proves nothing: the helper counts only while the list really is as young as the helper keeps it.
+            var late = now - from > TimeSpan.FromTicks(Math.Min(TimeSpan.FromDays(2).Ticks, (until - from).Ticks / 2));
+            var keeper = Boxes.HasAuthorityHelper(h)
+                ? late ? $"The authority helper is set up on this computer, but the list was last renewed on {Time.Day(from)}. Start the helper again: sonsetseal authority autostart --install"
+                    : "The authority helper on this computer renews it every day."
+                : "Nothing renews it by itself yet. On this computer, run once: sonsetseal authority autostart --install";
+            return now > until ? $"The list of withdrawn certificates RAN OUT on {Time.Day(until)}, so every check in the company has stopped. Run 'authority publish' now. {keeper}"
+                : $"The list of withdrawn certificates is good until {Time.Day(until)}. {keeper}";
+        }
+        catch (Exception e) when (e is JsonException or InvalidCastException or NullReferenceException or FormatException or ArgumentException or InvalidOperationException)
+        { return "The list of withdrawn certificates on this computer cannot be read. Restore the authority folder from a backup."; }
     }
 }

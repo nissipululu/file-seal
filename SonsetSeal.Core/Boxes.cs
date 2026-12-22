@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
+using SonsetSeal.Content;
 
 namespace SonsetSeal;
 
@@ -16,7 +17,8 @@ public static partial class Boxes
     public static readonly TimeSpan DefaultSettle = TimeSpan.FromSeconds(3);
 
     /// <summary>One short plain line about something that happened. An alert is something the person must look at.</summary>
-    public sealed record BoxNote(string Text, bool Alert);
+    /// <param name="Alone">Shown as a message of its own, never merged with others or counted among "more": it holds something the person has to read out.</param>
+    public sealed record BoxNote(string Text, bool Alert, bool Alone = false);
 
     /// <param name="Notes">The lines for the one on screen message that goes out for this batch.</param>
     public sealed record BoxReport(int Handled, int Problems, int Waiting, IReadOnlyList<BoxNote>? Notes = null);
@@ -53,13 +55,40 @@ public static partial class Boxes
         lock (WarnLock) return Warned.Add(key);
     }
 
-    public sealed record SealDefaults(string Department, string MadeBy, string? MadeFor, string? Rights, string? Contact, string? Edits, string? Reference, string? Share = null, string? Notify = null, IReadOnlyList<string>? Pins = null);
+    public sealed record SealDefaults(string Department, string MadeBy, string? MadeFor, string? Rights, string? Contact, string? Edits, string? Reference, string? Share = null, string? Notify = null, IReadOnlyList<string>? Pins = null, bool? Records = null);
 
-    private static bool IsTemporary(string name) =>
-        name.StartsWith('.') || name.StartsWith('~') || name.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
-        || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase)
-        || name.EndsWith(".why.txt", StringComparison.OrdinalIgnoreCase) || name.Equals("README.txt", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("status.txt", StringComparison.OrdinalIgnoreCase) || name.Equals("log.txt", StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// What the computer and Office leave in a folder by themselves, and this program's own notes. Nobody saved these there, so they are neither sealed nor
+    /// judged, and nobody hears about them. Everything else in a box is dealt with or spoken of. A real document cannot hide here under a borrowed name:
+    /// the marks are tiny, and a note counts only when it reads like one.
+    /// </summary>
+    private static bool IsLitter(string file)
+    {
+        var name = Path.GetFileName(file);
+        if (name is ".DS_Store" or ".localized" or "Icon\r" || name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) || name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) return true;
+        bool lockMark = name.StartsWith("~$", StringComparison.Ordinal) || name.StartsWith(".~lock.", StringComparison.Ordinal), macMark = name.StartsWith("._", StringComparison.Ordinal), note = name.EndsWith(".why.txt", StringComparison.OrdinalIgnoreCase);
+        if (!lockMark && !macMark && !note || Files.IsLink(file)) return false;
+        try
+        {
+            if (lockMark) return new FileInfo(file).Length <= 1024;
+            return Files.RunWithin(file, () =>
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var head = new byte[64];
+                var read = head.AsSpan(0, fs.ReadAtLeast(head, head.Length, throwOnEndOfStream: false));
+                if (macMark) return read.StartsWith((ReadOnlySpan<byte>)[0, 5, 0x16, 7]);   // how a Mac keeps a file's extra information on a drive of another kind
+                var text = Encoding.UTF8.GetString(read);
+                return fs.Length <= 16384 && NoteBeginnings.Any(b => text.StartsWith(b, StringComparison.Ordinal));
+            }, out var litter) && litter;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private const string CouldNotSeal = "This file could not be sealed. ", DoNotOpen = "Do not open this file. ", AboutTheFile = "About the file ";
+    private static readonly string[] NoteBeginnings = [CouldNotSeal, DoNotOpen, AboutTheFile];
+
+    /// <summary>A name that says the file is not finished, on a file that is still changing. Once it has sat still for ten minutes the name alone counts for nothing.</summary>
+    private static bool Unfinished(string file, DateTimeOffset now) => IsPartial(Path.GetFileName(file)) && StillChanging(file, now);
 
     private enum Readiness { Ready, Busy, Denied, NotAFile, Slow }
 
@@ -169,13 +198,14 @@ public static partial class Boxes
         if (why != null) WriteWhy(target, why);
     }
 
-    private static void Reject(string file, string root, string fromSub, string toSub, string reason)
+    private static string Reject(string file, string root, string fromSub, string toSub, string reason)
     {
         var relative = Path.GetRelativePath(Path.Combine(root, fromSub), file);
         var target = UniquePath(Path.Combine(root, toSub, relative));
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         Files.Move(file, target);
         WriteWhy(target, reason);
+        return target;
     }
 
     /// <summary>
@@ -189,7 +219,27 @@ public static partial class Boxes
         while (Encoding.UTF8.GetByteCount(stem + ".why.txt") > 240) stem = stem[..^1];
         var shortened = stem != name;
         var note = Path.Combine(Path.GetDirectoryName(target)!, shortened ? stem + "~.why.txt" : name + ".why.txt");
-        File.WriteAllText(note, (shortened ? $"About the file {Display.Safe(name)}\n" : "") + reason + "\n", new UTF8Encoding(false));
+        File.WriteAllText(note, (shortened ? $"{AboutTheFile}{Display.Safe(name)}\n" : "") + reason + "\n", new UTF8Encoding(false));
+    }
+
+    /// <summary>
+    /// What the company's content records say about a file with no good seal of its own, or null when they have nothing to add. It only ever adds a
+    /// sentence to a file that was already turned away: it cannot make a file pass, and if the lookup itself fails the file is treated as before.
+    /// </summary>
+    private static ContentFinding? LookUp(string root, Home home, string file, TrustPolicy trust, DateTimeOffset now)
+    {
+        try
+        {
+            var store = RecordStore.At(RecordStore.Local(home));
+            if (store.Count == 0) return null;
+            var finding = ContentMatch.Find(file, store, trust, now);
+            return finding.Code == "CANNOT_COMPARE" ? null : finding;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Log(root, $"CONTENT NOT COMPARED  {Display.Safe(Path.GetFileName(file))}  {e.GetType().Name}");
+            return null;
+        }
     }
 
     private static void Log(string root, string line) =>

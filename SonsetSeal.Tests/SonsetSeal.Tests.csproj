@@ -11,4 +11,7 @@
   <ItemGroup>
     <ProjectReference Include="..\SonsetSeal.Core\SonsetSeal.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Update="name-letters.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

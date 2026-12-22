@@ -26,7 +26,33 @@ public sealed class TrustPolicy
     public List<X509Certificate2> Roots { get; } = [];
     public HashSet<string> Pins { get; private init; } = [];
     public string? Problem { get; private set; }
+    /// <summary>Not a problem yet: the list is good, but it is in the last third of its life and nobody has renewed it. Said early, because on its last day every check stops.</summary>
+    public string? Warning { get; private set; }
+    /// <summary>The company the trusted authority was made for, to show a person whose seals this computer accepts.</summary>
+    internal string? Company => Roots.Count == 0 ? null : Names.Parts(Roots[0].SubjectName).Organisation;
     public Dictionary<string, RevokedEntry> Revoked { get; private set; } = [];
+    private string? _folder;
+    private readonly Dictionary<string, HashSet<string>?> _kept = [];
+
+    /// <summary>Was this seal of a withdrawn signer on the company's record before its computer was lost? Null when the record is not on this computer, so nobody can say.</summary>
+    internal bool? Keeps(RevokedEntry entry, string seal)
+    {
+        if (entry.Kept is not { } sha || _folder == null) return false;
+        lock (_kept)
+        {
+            if (!_kept.TryGetValue(sha, out var seals))
+            {
+                try
+                {
+                    var bytes = Files.ReadSmall(Authority.KeptIn(_folder, sha), Authority.MaxKept, TimeSpan.FromSeconds(15));
+                    seals = Crypto.Sha256Hex(bytes).ToLowerInvariant() == sha ? Encoding.ASCII.GetString(bytes).Split('\n', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal) : null;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { seals = null; }
+                _kept[sha] = seals;
+            }
+            return seals?.Contains(seal);
+        }
+    }
 
     internal static HashSet<string> NormalizePins(IEnumerable<string>? pins)
     {
@@ -49,13 +75,16 @@ public sealed class TrustPolicy
         var fingerprint = Crypto.Sha256Hex(root);
         if (pins.Count > 0 && !pins.Contains(fingerprint))
             throw new SealException($"The authority in the trust folder is not the one you pinned. Its fingerprint is {fingerprint}. Do not use this folder until you know why.");
-        var policy = new TrustPolicy();
+        var policy = new TrustPolicy { _folder = folder };
         policy.Roots.Add(root);
         var listPath = Path.Combine(folder, "revoked.json");
         if (!File.Exists(listPath)) { policy.Problem = "There is no list of withdrawn certificates in the trust folder."; return policy; }
         policy.Problem = RevocationList.Verify(File.ReadAllText(listPath), root, now, out var entries, out var number);
         if (policy.Problem != null) return policy;
         policy.Revoked = entries.ToDictionary(e => e.Serial);
+        var (from, until) = RevocationList.Dates(File.ReadAllText(listPath));
+        if (until - now < (until - from) / 3)
+            policy.Warning = $"The company's list of withdrawn certificates has not been renewed and runs out on {Time.Day(until)}. After that no file can be confirmed. Tell your issuing department.";
         if (seenStatePath != null) policy.RememberList(seenStatePath, fingerprint, number);
         return policy;
     }
@@ -199,7 +228,7 @@ public static class Checker
 
     private static X509ChainStatusFlags FlagsOf(X509Chain chain) => chain.ChainStatus.Aggregate(X509ChainStatusFlags.NoError, (all, one) => all | one.Status);
 
-    private static (string Status, string Reason)? VerifyChain(X509Certificate2 leaf, X509Certificate2Collection extras, TrustPolicy trust, DateTimeOffset at, out X509Certificate2? root)
+    internal static (string Status, string Reason)? VerifyChain(X509Certificate2 leaf, X509Certificate2Collection extras, TrustPolicy trust, DateTimeOffset at, out X509Certificate2? root)
     {
         root = null;
         using var chain = NewChain(extras, trust, at, online: false);
@@ -236,7 +265,7 @@ public static class Checker
         return ("NOT_TRUSTED", "The signing certificate does not check out.");
     }
 
-    private static string? SigningProblem(X509Certificate2 cert)
+    internal static string? SigningProblem(X509Certificate2 cert)
     {
         foreach (var ext in cert.Extensions)
         {
@@ -342,12 +371,19 @@ public static class Checker
             var usage = SigningProblem(leaf);
             if (usage != null) return new(path, "NOT_TRUSTED", usage);
 
-            var (cn, org) = Names.Parts(leaf.SubjectName);
+            var (cn, org) = Names.Parts(leaf.SubjectName); var kept = "";
             if (!trust.UseSystem)
             {
                 if (trust.Problem != null) return new(path, "CANNOT_CONFIRM", trust.Problem + " Without it nobody can tell whether the signer was withdrawn.");
                 if (trust.Revoked.TryGetValue(Crypto.NormSerial(leaf.SerialNumber), out var entry))
-                    return new(path, "REVOKED", $"{Display.Safe(cn)} was withdrawn as a signer on {Time.Day(entry.RevokedAt)} ({Display.Safe(entry.Reason)}).");
+                {
+                    var gone = $"{Display.Safe(cn)} was withdrawn as a signer on {Time.Day(entry.RevokedAt)} ({Display.Safe(entry.Reason)}).";
+                    // The date in the seal says nothing here: whoever has the lost computer writes it. Only what the authority had seen in time counts.
+                    var good = trust.Keeps(entry, SealNotes.Id(seal.SignedCanon));
+                    if (good == null) return new(path, "CANNOT_CONFIRM", gone + " The company kept a list of its earlier files that are still good, and that list is not on this computer yet.");
+                    if (good == false) return new(path, "REVOKED", gone + (entry.LostOn is { } lost ? $" This seal was not on the company's record before {Time.Full(lost)}." : ""));
+                    kept = $" {gone} The company had this seal on record before {Time.Full(entry.LostOn!.Value)}, so this file is still good.";
+                }
             }
             if (!Crypto.Verify(leaf, seal.SignedCanon, seal.Signature))
                 return new(path, "SEAL_BROKEN", "The information inside the seal was altered, so the seal no longer matches its signer.");
@@ -374,7 +410,7 @@ public static class Checker
             if (!same) return new(path, "CHANGED", "The file was changed after it was sealed.");
 
             var (issuerCn, issuerOrg) = Names.Parts(leaf.IssuerName);
-            var note = now > leaf.NotAfter ? " (the certificate has expired since, but it was valid when the file was sealed)" : "";
+            var note = now > leaf.NotAfter ? " The certificate has expired since, but it was valid when the file was sealed." : ""; note += kept;
             var authority = Crypto.ShortFingerprint(root ?? leaf);
             var details = new CheckDetails(cn ?? "unknown", org, issuerCn ?? "unknown", issuerOrg, authority, seal.SealedAt, leaf.NotAfter,
                 Fields.InOrder(seal.Claims).ToList(), note.Trim());
@@ -396,6 +432,9 @@ public static class Checker
         }
     }
 
+    /// <summary>The answer in two or three words, the same everywhere a person reads it.</summary>
+    public static string Label(CheckResult r) => r.Ok ? "Verified" : r.Status == "NO_SEAL" ? "No seal" : "Do not open";
+
     public static string Render(CheckResult r, bool colour)
     {
         static string Paint(string text, string code, bool on) => on ? $"\u001b[{code}m{text}\u001b[0m" : text;
@@ -414,10 +453,9 @@ public static class Checker
             lines.AddRange(d.Claims.Select(c => Fields.IsKnown(c.Key)
                 ? $"             {c.Key.PadRight(13)} {Display.Safe(c.Value)}"
                 : $"             Extra: {Display.Safe(c.Key)} {Display.Safe(c.Value)}"));
-            if (d.Note.Length > 0) lines.Add($"             Note          {d.Note.Replace(") (", "; ").Trim('(', ')')}");
+            if (d.Note.Length > 0) lines.Add($"             Note          {d.Note}");
             return string.Join("\n", lines);
         }
-        var label = r.Status == "NO_SEAL" ? "NO SEAL" : "DO NOT OPEN";
-        return $"{Paint(label.PadRight(11), "1;31", colour)}  {name}\n             {Display.Safe(r.Reason)}";
+        return $"{Paint(Label(r).ToUpperInvariant().PadRight(11), "1;31", colour)}  {name}\n             {Display.Safe(r.Reason)}";
     }
 }

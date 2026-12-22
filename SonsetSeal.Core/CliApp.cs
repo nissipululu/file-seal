@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using SonsetSeal.Content;
 
 namespace SonsetSeal;
 
@@ -11,27 +12,42 @@ public static class CliApp
     {
         ["authority init"] = new(["--company", "--department", "--years", "--list-days", "--home"], []),
         ["authority sign"] = new(["--request", "--name", "--key", "--days", "--home"], []),
-        ["authority revoke"] = new(["--name", "--serial", "--reason", "--list-days", "--home"], []),
+        ["authority revoke"] = new(["--name", "--serial", "--reason", "--lost-on", "--list-days", "--home"], []),
         ["authority publish"] = new(["--list-days", "--home"], []),
         ["authority list"] = new(["--home"], []),
+        ["authority backup"] = new(["--to", "--home"], []),
+        ["authority restore"] = new(["--from", "--share", "--list", "--home"], []),
+        ["authority run"] = new(["--folder", "--home"], ["--once"]),
+        ["authority autostart"] = new(["--home"], ["--install", "--remove"]),
+        ["authority supervise"] = new(["--folder", "--home", "--login-item"], []),
         ["department request"] = new(["--name", "--home"], ["--key-file"]),
         ["department install"] = new(["--cert", "--department", "--home"], []),
         ["department list"] = new(["--home"], []),
+        ["department renew"] = new(["--name", "--home"], []),
         ["department remove"] = new(["--name", "--home"], []),
-        ["seal"] = new(["--made-by", "--made-for", "--what", "--edits", "--rights", "--contact", "--reference", "--department", "--store-cert", "--out", "--home"],
+        ["seal"] = new(["--made-by", "--made-for", "--what", "--edits", "--rights", "--contact", "--reference", "--department", "--store-cert", "--out", "--share", "--records", "--home"],
             ["--replace", "--force"]),
-        ["check"] = new(["--trust", "--pin-root", "--home"], ["--system", "--json"]),
+        ["check"] = new(["--trust", "--pin-root", "--share", "--home"], ["--system", "--json"]),
         ["authority share-setup"] = new(["--share", "--home"], []),
         ["authority inbox"] = new(["--home"], []),
         ["authority approve"] = new(["--name", "--key", "--days", "--home"], []),
-        ["setup"] = new(["--share", "--department", "--made-by", "--made-for", "--rights", "--contact", "--edits", "--reference", "--box-folder", "--also-watch", "--notify", "--pin-root", "--home"],
+        ["setup"] = new(["--share", "--department", "--made-by", "--made-for", "--rights", "--contact", "--edits", "--reference", "--box-folder", "--also-watch", "--notify", "--records", "--pin-root", "--home"],
             ["--key-file", "--no-autostart", "--no-start", "--no-downloads", "--trust-on-first-use"]),
         ["uninstall"] = new(["--box-folder", "--department", "--home"], []),
         ["notify-test"] = new([], []),
-        ["seal-box setup"] = new(["--folder", "--department", "--made-by", "--made-for", "--rights", "--contact", "--edits", "--reference", "--share", "--notify", "--pin-root", "--home"], []),
+        ["seal-box setup"] = new(["--folder", "--department", "--made-by", "--made-for", "--rights", "--contact", "--edits", "--reference", "--share", "--notify", "--records", "--pin-root", "--home"], []),
         ["seal-box run"] = new(["--folder", "--settle", "--home"], ["--once"]),
         ["seal-box autostart"] = new(["--folder", "--home"], ["--install", "--remove"]),
         ["seal-box supervise"] = new(["--folder", "--home", "--login-item"], []),
+        ["records add"] = new(["--department", "--store-cert", "--share", "--home"], []),
+        ["describe"] = new([], []),
+        ["window state"] = new(["--home"], []),
+        ["window check"] = new(["--home"], []),
+        ["window seal"] = new(["--made-by", "--made-for", "--what", "--edits", "--home"], []),
+        ["window read-line"] = new(["--line", "--home"], []),
+        ["window join"] = new(["--line", "--department", "--home"], []),
+        ["window practice"] = new(["--home"], []),
+        ["window stop-practice"] = new(["--home"], []),
         ["check-box setup"] = new(["--folder", "--trust", "--trust-share", "--pin-root", "--also-watch", "--notify", "--home"], ["--trust-on-first-use"]),
         ["check-box run"] = new(["--folder", "--settle", "--home"], ["--once"]),
         ["check-box autostart"] = new(["--folder", "--home"], ["--install", "--remove"]),
@@ -44,6 +60,9 @@ public static class CliApp
     /// <summary>Set only by the test program, in the process. Nothing outside the process, not an environment variable, can turn the test options on.</summary>
     internal static bool AllowTestOptions;
     private static bool TestOptions => AllowTestOptions;
+
+    /// <summary>Where typed answers come from. The test program puts its own words here.</summary>
+    internal static TextReader Input = Console.In;
 
     private sealed class Args
     {
@@ -82,8 +101,8 @@ public static class CliApp
                 if (!a.Options.TryGetValue(token, out var list)) a.Options[token] = list = [];
                 list.Add(argv[++i]);
             }
-            // Only seal and check take file names. A stray word anywhere else is a mistake, and an option that was meant to count must not be lost.
-            if (command is not ("seal" or "check") && a.Positional.Count > 0)
+            // Only the commands that work on files take file names. A stray word anywhere else is a mistake, and an option that was meant to count must not be lost.
+            if (command is not ("seal" or "check" or "records add" or "describe" or "window check" or "window seal") && a.Positional.Count > 0)
                 throw new SealException($"I do not know what '{Display.Safe(a.Positional[0])}' means here. Options start with two dashes, for example --name.");
             return a;
         }
@@ -111,9 +130,14 @@ public static class CliApp
                            (IT gives the whole command: share-setup prints it, with the authority's fingerprint as --pin-root.
                             Setup prints the department's own key fingerprint. The department tells IT that fingerprint, in person or by phone.
                             For a trial on your own, --trust-on-first-use can stand in for --pin-root.)
+                           authority autostart --install   (on IT's computer: renews the company's list every day. Without it all checks stop after 30 days)
           IT, per request: authority inbox            (see who is waiting)
                            authority approve --name "Marketing Department" --key KEYFINGERPRINT
           After that nobody types anything: save files into Seal box/Drop here, open files from Check box/Verified.
+          Once a year:     a department's computer asks for its new certificate by itself, 30 days before the old one runs out, and shows a new key.
+                           The department tells IT that key, and IT approves it with the same two commands. Files sealed before stay good.
+          Every sealed document or picture also leaves a small signed content record in the share, so a copy that lost its seal (saved again, sent
+          through a chat app) can still be recognised. The record holds hashes and a coarse look, not the words or the picture. --records off turns it off.
           setup also watches the user's Downloads folder (leave it out with --no-downloads, add more with --also-watch FOLDER).
           A sealed file found there is checked: a genuine one stays put and you get a message, a bad one moves to Check box/Rejected.
           --notify all, problems or off sets the messages on the screen. Take it all off the computer again with: uninstall (your files stay).
@@ -124,13 +148,19 @@ public static class CliApp
           authority sign --request request.csr.pem --name "Marketing Department" --key KEYFINGERPRINT
                (type the department's name yourself, as you know it, so a look alike name cannot slip through)
           authority revoke --name "Marketing Department" --reason "laptop lost"
-          authority publish
+              --lost-on 2026-12-18 keeps what this authority had on record before that day; it can also be given later
+          authority publish                         (a fresh list of withdrawn certificates, as long as the last one, or --list-days DAYS)
+          authority autostart --install             (starts the helper now and at every login: a fresh list every day, in the company share too. --remove stops it)
+          authority run --once                      (one look by the helper, for a scheduler of your own)
           authority list
+          authority backup --to FOLDER              (one encrypted file with the whole authority, and a recovery code to write on paper)
+          authority restore --from COPY             (puts it on another computer; it asks for the code. --share says where the company share is now)
 
         Each sealing department:
           department request --name "Marketing Department"
           department install --cert certificate.pem
           department list
+          department renew                          (a new key and request in the last 30 days of a certificate; the Seal box does this by itself)
           seal FILE... --made-by "J. Smith" --made-for "Leasing team" --what "Listing photo, 12 Example St"
                (optional: --edits --rights --contact --reference)
 
@@ -146,6 +176,9 @@ public static class CliApp
           check FILE_OR_FOLDER... --trust TRUSTFOLDER [--pin-root SHA256FINGERPRINT]
           check FILE_OR_FOLDER... --system --pin-root SHA256FINGERPRINT   (company on Microsoft AD CS)
 
+          check FILE... --trust TRUSTFOLDER --share SHARE   (also says whether a file with no seal is a copy of something the company sealed)
+          records add FILE...                       (a department gives files it sealed before 0.5 their content record)
+
         Add --home FOLDER to keep everything in another folder. Add --json to check for machine output. "version" shows the version.
         """;
 
@@ -160,7 +193,7 @@ public static class CliApp
         if (argv[0] is "version" or "--version") { o.WriteLine("Sonset file seal " + Version); return 0; }
         var group = argv[0];
         var rest = argv.Skip(1).ToArray();
-        if (group is "authority" or "department" or "seal-box" or "check-box")
+        if (group is "authority" or "department" or "seal-box" or "check-box" or "records" or "window")
         {
             if (rest.Length == 0) throw new SealException($"'{group}' needs a command. Run with no arguments for the list.");
             var key = $"{group} {rest[0]}";
@@ -173,6 +206,7 @@ public static class CliApp
             "uninstall" => RunUninstall(Args.Parse(rest, "uninstall"), o),
             "notify-test" => RunNotifyTest(Args.Parse(rest, "notify-test"), o),
             "seal" => RunSeal(Args.Parse(rest, "seal"), o),
+            "describe" => RunDescribe(Args.Parse(rest, "describe"), o),
             "check" => RunCheck(Args.Parse(rest, "check"), o),
             _ => throw new SealException($"I do not know the command '{Display.Safe(group)}'. Run with no arguments for the list.")
         };
@@ -184,6 +218,7 @@ public static class CliApp
     {
         var home = HomeOf(a);
         var now = Time.Now();
+        if (group == "window") return Desk.Run(home, command, a.Positional, a.One, now, o);
         switch (group, command)
         {
             case ("authority", "init"):
@@ -198,11 +233,11 @@ public static class CliApp
                 return 0;
             }
             case ("authority", "revoke"):
-                o.WriteLine(Authority.Revoke(home, a.One("--name"), a.One("--serial"), a.One("--reason"), a.Number("--list-days", 30), now));
+                o.WriteLine(Authority.Revoke(home, a.One("--name"), a.One("--serial"), a.One("--reason"), a.Number("--list-days", Authority.ListDays(home)), now, a.One("--lost-on") is { } day ? Authority.ParseLostOn(day) : null));
                 return 0;
             case ("authority", "publish"):
             {
-                var list = Authority.Publish(home, now, a.Number("--list-days", 30), null);
+                var list = Authority.Publish(home, now, a.Number("--list-days", Authority.ListDays(home)), null);
                 o.WriteLine($"Signed a fresh list of withdrawn certificates (number {(int)list["number"]!}, {list["revoked"]!.AsArray().Count} on it). It is good until {Time.Day(Time.ParseIso((string)list["next_update"]!))}.");
                 o.WriteLine($"Copy {home.Trust} to every checking computer.");
                 return 0;
@@ -210,6 +245,24 @@ public static class CliApp
             case ("authority", "list"):
                 foreach (var line in Authority.List(home, now)) o.WriteLine(line);
                 return 0;
+            case ("authority", "backup"):
+                o.WriteLine(Authority.Backup(home, a.Need("--to"), now));
+                return 0;
+            case ("authority", "restore"):
+            {
+                var from = a.Need("--from");
+                // Typed here and never on the command line, where it would stay in the history of the terminal.
+                o.Write("Type the recovery code from the paper, then press Return: ");
+                o.WriteLine("\n" + Authority.Restore(home, from, Input.ReadLine() ?? "", a.One("--share"), a.One("--list"), now));
+                return 0;
+            }
+            case ("authority", "run"):
+                return RunHelper(a, home, o);
+            case ("authority", "autostart"):
+                Authority.Need(home);
+                return Autostart(group, a, home, o);
+            case ("authority", "supervise"):
+                return SuperviseBox(group, a, home, o);
             case ("authority", "share-setup"):
                 o.WriteLine(Authority.ShareSetup(home, a.Need("--share")));
                 return 0;
@@ -230,8 +283,17 @@ public static class CliApp
                 return 0;
             }
             case ("department", "list"):
-                foreach (var line in Department.List(home)) o.WriteLine(line);
+                foreach (var line in Department.List(home, now)) o.WriteLine(line);
                 return 0;
+            case ("department", "renew"):
+            {
+                var state = Department.Renew(home, a.One("--name"), now);
+                o.WriteLine($"A new key and its request are ready. The certificate in use is good until {Time.Day(state.Until)} and goes on working until the new one is installed.");
+                o.WriteLine($"  Send this request to the issuing department. It holds no secret: {Department.RenewalRequest(home, a.One("--name"))}");
+                o.WriteLine($"  Tell them this key fingerprint, in person or by phone: {state.Key}");
+                o.WriteLine("  When the certificate comes back, run 'department install'. A Seal box that is set up with a company share does all of this by itself.");
+                return 0;
+            }
             case ("department", "remove"):
                 Department.Remove(home, a.Need("--name"));
                 o.WriteLine("Removed that department and its key from this computer.");
@@ -240,8 +302,17 @@ public static class CliApp
             {
                 var department = a.Need("--department");
                 o.WriteLine(Boxes.SetupSealBox(a.Need("--folder"), new Boxes.SealDefaults(department, a.One("--made-by") ?? department,
-                    a.One("--made-for"), a.One("--rights"), a.One("--contact"), a.One("--edits"), a.One("--reference"), a.One("--share"), a.One("--notify"), a.Many("--pin-root"))));
+                    a.One("--made-for"), a.One("--rights"), a.One("--contact"), a.One("--edits"), a.One("--reference"), a.One("--share"), a.One("--notify"), a.Many("--pin-root"), OnOff(a))));
                 return 0;
+            }
+            case ("records", "add"):
+            {
+                // For files that were sealed before content records existed.
+                if (a.Positional.Count == 0) throw new SealException("Say which sealed files to add.");
+                var identity = a.One("--store-cert") is { } thumbprint ? StoreCertIdentity.FromStore(thumbprint) : Department.Load(home, a.One("--department"));
+                var all = true;
+                foreach (var file in a.Positional) all &= AddRecord(home, file, identity, a.One("--share"), o, say: true);
+                return all ? 0 : 1;
             }
             case ("seal-box", "run"):
             {
@@ -271,15 +342,19 @@ public static class CliApp
     {
         var home = HomeOf(a);
         o.WriteLine("Setting up this department:");
-        o.WriteLine(SetupFlow.Run(home, new SetupFlow.Options
+        o.WriteLine(SetupFlow.Run(home, SetupOptions(a), Time.Now()));
+        return 0;
+    }
+
+    /// <summary>The words after "setup", read the same way for the command line and for a line a person pastes into the window.</summary>
+    internal static SetupFlow.Options SetupOptions(string[] words) => SetupOptions(Args.Parse(words, "setup"));
+    private static SetupFlow.Options SetupOptions(Args a) => new()
         {
             Share = a.Need("--share"), Department = a.Need("--department"), MadeBy = a.One("--made-by"), MadeFor = a.One("--made-for"), Rights = a.One("--rights"),
             Contact = a.One("--contact"), Edits = a.One("--edits"), Reference = a.One("--reference"), BoxFolder = a.One("--box-folder"), KeyFile = a.Flags.Contains("--key-file"),
             NoAutostart = a.Flags.Contains("--no-autostart"), NoStart = a.Flags.Contains("--no-start"), AlsoWatch = a.Many("--also-watch"),
-            NoDownloads = a.Flags.Contains("--no-downloads"), Notify = a.One("--notify"), PinRoots = a.Many("--pin-root"), TrustOnFirstUse = a.Flags.Contains("--trust-on-first-use")
-        }, Time.Now()));
-        return 0;
-    }
+            NoDownloads = a.Flags.Contains("--no-downloads"), Notify = a.One("--notify"), PinRoots = a.Many("--pin-root"), TrustOnFirstUse = a.Flags.Contains("--trust-on-first-use"), Records = OnOff(a)
+        };
 
     private static int RunUninstall(Args a, TextWriter o)
     {
@@ -363,11 +438,11 @@ public static class CliApp
     }
 
     /// <summary>Only one copy of a box runs at a time. A second copy waits here and takes over if the first stops.</summary>
-    private static Boxes.BoxLock? TakeBox(string folder, TextWriter o, CancellationToken stop)
+    private static Boxes.BoxLock? TakeBox(string folder, TextWriter o, CancellationToken stop, string busy = "This box is already being watched by another copy of the program.")
     {
         var held = Boxes.BoxLock.TryTake(folder);
         if (held != null) return held;
-        o.WriteLine("This box is already being watched by another copy of the program. This copy waits and takes over if that one stops. Press Control C to quit.");
+        o.WriteLine(busy + " This copy waits and takes over if that one stops. Press Control C to quit.");
         while (!stop.IsCancellationRequested)
         {
             stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(10));
@@ -381,7 +456,7 @@ public static class CliApp
     /// <summary>Shows, and with --install writes, the file that makes a box start at login. It never starts anything itself.</summary>
     private static int Autostart(string group, Args a, Home home, TextWriter o)
     {
-        var folder = a.Need("--folder");
+        var folder = group == Boxes.AuthorityGroup ? Boxes.AuthorityHelperFolder(home) : a.Need("--folder");
         if (a.Flags.Contains("--install") && a.Flags.Contains("--remove")) throw new SealException("Use either --install or --remove, not both.");
         if (a.Flags.Contains("--remove"))
         {
@@ -391,11 +466,56 @@ public static class CliApp
         var item = Boxes.LoginItemFor(group, folder, home.Root);
         if (!a.Flags.Contains("--install"))
         {
-            o.WriteLine($"This would be written to {item.Path}:\n\n{item.Text}\nAdd --install to write it and start the box now; it then starts at every login. Add --remove to stop it and take it away.");
+            o.WriteLine($"This would be written to {item.Path}:\n\n{item.Text}\nAdd --install to write it and start it now; it then starts at every login. Add --remove to stop it and take it away.");
             return 0;
         }
+        if (group == Boxes.AuthorityGroup) Directory.CreateDirectory(folder);
         o.WriteLine(Boxes.InstallAutostart(group, folder, home.Root, startNow: true));
+        if (group == Boxes.AuthorityGroup) o.WriteLine($"It signs a fresh list of withdrawn certificates every day, as long as you are signed in on this computer. For a server nobody signs in to, let its scheduler run 'authority run --once' every day instead. {Path.Combine(folder, "status.txt")} says how things stand.");
         return 0;
+    }
+
+    /// <summary>The authority helper: one look with --once, otherwise a look every minute until it is stopped.</summary>
+    private static int RunHelper(Args a, Home home, TextWriter o)
+    {
+        Authority.Need(home);
+        var folder = Boxes.AuthorityHelperFolder(home);
+        if (a.Flags.Contains("--once"))
+        {
+            var report = Boxes.RunAuthorityHelperOnce(home, Time.Now());
+            o.Write(File.ReadAllText(Path.Combine(folder, "status.txt")));
+            foreach (var note in report.Notes ?? []) o.WriteLine($"  Look at this: {note.Text}");
+            return Authority.ShareHasNewest(home) ? 0 : 1;
+        }
+        using var stop = new CancellationTokenSource();
+        var registrations = StopOnRequest(stop);
+        using var held = TakeBox(folder, o, stop.Token, "The authority helper is already running on this computer.");
+        if (held == null) return 0;
+        o.WriteLine("Keeping the list of withdrawn certificates fresh. Press Control C to stop.");
+        Boxes.RunLoop(() => Boxes.RunAuthorityHelperOnce(home, Time.Now()), o, stop.Token, interval: Boxes.HelperEvery);
+        foreach (var r in registrations) r.Dispose();
+        return 0;
+    }
+
+    private static bool? OnOff(Args a) => a.One("--records") switch { null => null, "on" => true, "off" => false, _ => throw new SealException("--records must be on or off.") };
+
+    /// <summary>Reads one document for the copy of this program that asked. Not for people, so the help does not list it.</summary>
+    private static int RunDescribe(Args a, TextWriter o)
+    {
+        if (a.Positional.Count != 2 || !long.TryParse(a.Positional[1], out var length)) throw new SealException("Give one file and its length.");
+        o.Write(ContentReader.Describe(a.Positional[0], length));
+        return 0;
+    }
+
+    private static bool AddRecord(Home home, string file, SigningIdentity identity, string? share, TextWriter o, bool say)
+    {
+        var name = Display.Safe(Path.GetFileName(file));
+        var record = ContentRecord.Make(file, identity, out var why);
+        if (record == null) { o.WriteLine($"  No content record for {name}: {Display.Safe(why)}"); return false; }
+        RecordStore.Keep(home, record, share != null);
+        if (share != null) RecordStore.Send(home, share, TimeSpan.Zero);
+        if (say) o.WriteLine($"Added a content record for {name}.");
+        return true;
     }
 
     private static int RunSeal(Args a, TextWriter o)
@@ -413,10 +533,18 @@ public static class CliApp
         var identity = a.One("--store-cert") is { } thumbprint ? StoreCertIdentity.FromStore(thumbprint) : Department.Load(home, a.One("--department"));
         var sealedAt = a.One("--sealed-at") is { } text ? Time.ParseWhen(text) : (DateTimeOffset?)null;
         var (cn, _) = Names.Parts(identity.Certificate.SubjectName);
+        var records = OnOff(a) != false;
         foreach (var file in a.Positional)
         {
             var output = Sealer.Seal(file, identity, fields, a.One("--out"), a.Flags.Contains("--replace"), a.Flags.Contains("--force"), sealedAt);
             o.WriteLine($"Sealed {Display.Safe(Path.GetFileName(file))} as {Display.Safe(Path.GetFileName(output))}. The original is untouched. Signed by {Display.Safe(cn)}.");
+            using (var fs = File.OpenRead(output))
+                if (SealFormat.ReadTrailer(fs) is { } t && Carrier.Open(fs, t.BodyLength) != null) o.WriteLine("  A seal would damage this kind of file, so it travels in a ZIP. Anyone can open the ZIP to get the file, exactly as it was.");
+            if ((a.One("--share") ?? (Desk.Find(home) is { HasSealBox: true } at ? Boxes.SealSettings(at.SealBox)?.Share : null)) is { } company) Desk.Noted(home, output, identity, company, Time.Now());
+            // The file is sealed at this point whatever happens to its record, so a problem here is said and never turns into a failed seal.
+            if (records)
+                try { AddRecord(home, output, identity, a.One("--share"), o, say: false); }
+                catch (Exception e) when (e is SealException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException) { o.WriteLine($"  No content record was made: {Display.Safe(e.Message)}"); }
         }
         return 0;
     }
@@ -432,14 +560,20 @@ public static class CliApp
             if (a.One("--trust") != null) throw new SealException("Use either --system or --trust, not both. They mean different things.");
             trust = TrustPolicy.FromSystem(a.Many("--pin-root"));
         }
+        // With no trust folder given, a department computer checks the way its own Check box does: the same authority, the same lists, the same records.
+        else if (a.One("--trust") == null && a.Many("--pin-root").Count == 0 && !File.Exists(Path.Combine(home.Trust, "ca.pem")) && Desk.Find(home) is { Practice: false, HasCheckBox: true } here) trust = Desk.Trust(here, now);
         else trust = TrustPolicy.FromFolder(a.One("--trust") ?? home.Trust, now, a.Many("--pin-root"), home.SeenLists);
         var files = Checker.Collect(a.Positional).ToList();
         if (files.Count == 0) throw new SealException("There is nothing to check.");
         var results = files.Select(f => Checker.Check(f, trust, now)).ToList();
+        // A file with no good seal of its own may still be a copy of something the company sealed. This adds words, never a pass: the exit code is the seal's alone.
+        if (a.One("--share") is { } share) RecordStore.Fetch(home, share, trust, now, TimeSpan.Zero);
+        var store = RecordStore.At(RecordStore.Local(home));
+        var content = results.Select(r => store.Count > 0 && r.Status is ("NO_SEAL" or "CHANGED") ? ContentMatch.Find(r.File, store, trust, now) : null).ToList();
         if (a.Flags.Contains("--json"))
         {
             var array = new JsonArray();
-            foreach (var r in results)
+            foreach (var (r, about) in results.Zip(content))
             {
                 var item = new JsonObject { ["file"] = r.File, ["status"] = r.Status, ["ok"] = r.Ok, ["reason"] = r.Reason };
                 if (r.Details is { } d)
@@ -453,6 +587,16 @@ public static class CliApp
                         ["certificate_valid_until"] = Time.Iso(d.CertificateValidUntil), ["claims"] = claims, ["note"] = d.Note
                     };
                 }
+                if (about != null)
+                {
+                    var c = new JsonObject { ["code"] = about.Code, ["headline"] = about.Headline, ["explain"] = about.Explain, ["limits"] = about.Limits, ["where"] = new JsonArray(about.Where.Select(w => (JsonNode)JsonValue.Create(w)!).ToArray()) };
+                    if (about.Seal is { } s)
+                    {
+                        var claims = new JsonObject(); foreach (var (k, v) in s.Claims) claims[k] = v;
+                        c["original"] = new JsonObject { ["signer"] = s.Signer, ["organisation"] = s.Organisation, ["sealed_at"] = Time.Iso(s.SealedAt), ["claims"] = claims };
+                    }
+                    item["content"] = c;
+                }
                 array.Add(item);
             }
             o.WriteLine(array.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
@@ -460,7 +604,11 @@ public static class CliApp
         else
         {
             var colour = !Console.IsOutputRedirected && Environment.GetEnvironmentVariable("NO_COLOR") == null;
-            foreach (var r in results) o.WriteLine(Checker.Render(r, colour));
+            foreach (var (r, about) in results.Zip(content))
+            {
+                o.WriteLine(Checker.Render(r, colour));
+                if (about != null) o.WriteLine(string.Join("\n", ContentMatch.Render(about).Split('\n').Select(l => "             " + l)));
+            }
             if (results.Count > 1) o.WriteLine($"\n{results.Count(r => r.Ok)} of {results.Count} files passed.");
         }
         return results.All(r => r.Ok) ? 0 : 1;

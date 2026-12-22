@@ -18,7 +18,17 @@ if (args.Length >= 2 && args[0] == "--idle-copy")
     return 0;
 }
 
+// Some tests need real separate copies of the program running at the same time. They are this test program, given the program's own words.
+if (args.Length > 1 && args[0] == "--as-program") { Environment.SetEnvironmentVariable("SONSETSEAL_NOTIFY", "off"); return CliApp.Run(args[1..], Console.Out, Console.Error); }
+
+// The program reads documents in a second copy of itself. Here that copy is this test program.
+if (args.Length > 0 && args[0] == "describe") return CliApp.Run(args, Console.Out, Console.Error);
+SonsetSeal.Content.ContentReader.Self = (Environment.ProcessPath!, Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet" ? [typeof(ContentTests).Assembly.Location] : []);
+
 var skipStore = !args.Contains("--with-store");
+// The suite is in nine parts that do not depend on each other, so they can run side by side: --part 1 to --part 9. With no --part everything runs.
+var onlyPart = Array.IndexOf(args, "--part") is var at and >= 0 && at + 1 < args.Length ? int.Parse(args[at + 1]) : 0;
+bool Part(int n) => onlyPart == 0 || onlyPart == n;
 var results = new List<(string Name, bool Ok)>();
 var started = Stopwatch.StartNew();
 
@@ -30,6 +40,7 @@ void Expect(string name, bool ok, string detail = "")
 
 var tempRoot = Path.Combine(Environment.GetEnvironmentVariable("SEAL_TEST_TMP") ?? Path.GetTempPath(), "sonsetseal-tests-" + Guid.NewGuid().ToString("N")[..8]);
 Directory.CreateDirectory(tempRoot);
+Environment.SetEnvironmentVariable("SONSETSEAL_HOME", Path.Combine(tempRoot, "default-home"));   // a command that names no home must not write into the real one
 var now = Time.Now();
 // Nothing in this run may show a message on the screen, look at the real Downloads folder, or write to the real login items folder.
 Environment.SetEnvironmentVariable("SONSETSEAL_NOTIFY", "off");
@@ -129,6 +140,16 @@ var trust = home.Trust;
 
 Console.WriteLine($"Working in {tempRoot}\n");
 
+void Sh(string command)
+{
+    using var p = Process.Start(new ProcessStartInfo("/bin/sh", ["-c", command]) { RedirectStandardError = true, RedirectStandardOutput = true })!;
+    p.WaitForExit();
+}
+
+var impostor = NewCompany("impostor");
+
+if (Part(1))
+{
 // 1 to 9: the basics and the cheats
 var good = Seal(doc, marketing);
 var r1 = Full(good, trust);
@@ -169,7 +190,6 @@ var t9 = Path.Combine(files, "t9.pdf"); WriteWith(t9, File.ReadAllBytes(other), 
 Verdicts("9  a real seal moved onto a different file is caught", t9, trust, "CHANGED");
 
 // 10 to 18: who is trusted
-var impostor = NewCompany("impostor");
 var impostorDept = MakeDepartment(impostor, "Marketing Department");
 var fake = Seal(doc, impostorDept);
 var rImpostor = Full(fake, trust);
@@ -335,8 +355,8 @@ Expect("38 a damaged request is refused", Throws<SealException>(() => Authority.
 Expect("39 sealing over the original is refused", Throws<SealException>(() => Sealer.Seal(other, leasing, Fields3(), other), "never overwrite"));
 Expect("40 sealing a sealed file needs replace", Throws<SealException>(() => Sealer.Seal(beforeLeasing, leasing, Fields3(), Path.Combine(files, "x.bin")), "already carries"));
 var resealed = Path.Combine(files, "resealed.bin");
-Sealer.Seal(beforeLeasing, leasing, Fields3(), resealed, replace: true);
-Expect("40b replace strips the old seal and the new one passes", Verdict(resealed, trust) == "VERIFIED" && File.ReadAllBytes(resealed).AsSpan(0, 3000).SequenceEqual(File.ReadAllBytes(other)));
+resealed = Sealer.Seal(beforeLeasing, leasing, Fields3(), resealed, replace: true);   // bytes of no known kind, so they travel in a ZIP
+Expect("40b replace strips the old seal and the new one passes", Verdict(resealed, trust) == "VERIFIED" && File.ReadAllBytes(resealed).AsSpan().IndexOf(File.ReadAllBytes(other)) == 30 + System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(File.ReadAllBytes(resealed).AsSpan(26)));
 foreach (var required in Fields.Required)
 {
     var less = Fields3(); less.Remove(required);
@@ -383,11 +403,11 @@ Verdicts("44c a change deep inside a big file is caught", bigSealed, trust, "CHA
     Expect("46d department install", Code("department", "install", "--cert", certPath) == 0);
     var src = Path.Combine(files, "cli.txt"); File.WriteAllText(src, "cli test");
     Expect("46e seal with the fields as options", Code("seal", src, "--made-by", "J. Smith", "--made-for", "Leasing team", "--what", "Test file") == 0);
-    var res = Cli("check", Path.Combine(files, "cli.sealed.txt"), "--home", cliHome);
+    var res = Cli("check", Path.Combine(files, "cli.txt.sealed.zip"), "--home", cliHome);
     Expect("46f check says VERIFIED, exit 0, and names the issuing department", res.Code == 0 && res.Out.Contains("VERIFIED") && res.Out.Contains("Issued by     IT Department, Example Property Group"), res.Out + res.Err);
     var folderRes = Cli("check", files, "--trust", Path.Combine(cliHome, "trust"));
     Expect("46g checking a folder returns failure when any file fails and counts them", folderRes.Code == 1 && folderRes.Out.Contains("files passed"));
-    var json = Cli("check", Path.Combine(files, "cli.sealed.txt"), "--home", cliHome, "--json");
+    var json = Cli("check", Path.Combine(files, "cli.txt.sealed.zip"), "--home", cliHome, "--json");
     Expect("46h --json gives a machine readable answer", JsonNode.Parse(json.Out)![0]!["status"]!.ToString() == "VERIFIED" && JsonNode.Parse(json.Out)![0]!["details"]!["issued_by"]!.ToString() == "IT Department");
     Expect("46i a check with no trust folder fails closed (exit 2)", Cli("check", src, "--trust", Path.Combine(tempRoot, "nowhere")).Code == 2);
     Expect("46j seal with a missing required field exits 2 and says which", Cli("seal", src, "--made-by", "x", "--made-for", "y", "--home", cliHome, "--force").Err.Contains("What it is"));
@@ -454,11 +474,6 @@ if (File.Exists("/usr/bin/openssl"))
 // ===================================================================================================
 // Holes found in review: each repro became a test.
 // ===================================================================================================
-void Sh(string command)
-{
-    using var p = Process.Start(new ProcessStartInfo("/bin/sh", ["-c", command]) { RedirectStandardError = true, RedirectStandardOutput = true })!;
-    p.WaitForExit();
-}
 
 var signerUse = new Action<CertificateRequest>(r =>
 {
@@ -551,7 +566,8 @@ if (!OperatingSystem.IsWindows())
 {
     using var k = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     Expect("56 a look alike name (a Cyrillic letter) is caught because the person types the name themselves",
-        Throws<SealException>(() => Authority.SignRequest(home, Csr("Mаrketing Desk", k), "Marketing Desk", 100, now), "you said"));
+        Throws<SealException>(() => Authority.SignRequest(home, Csr("Mаrketing Desk", k), "Marketing Desk", 100, now), "two alphabets")
+        && Throws<SealException>(() => Authority.SignRequest(home, Csr("\u0420\u0410\u0421\u0415 Desk", k), "PACE Desk", 100, now), "you said"));   // a whole word of look alikes is only caught by the typing
     Expect("56b a name with a double space is refused", Throws<SealException>(() => Authority.SignRequest(home, Csr("Marketing  Desk", k), "Marketing  Desk", 100, now), "single spaces"));
     Expect("56c a name with an invisible character is refused", Throws<SealException>(() => Authority.SignRequest(home, Csr("Mark​eting Desk", k), "Mark​eting Desk", 100, now), "invisible"));
     Expect("56d a name with a direction changing character is refused", Throws<SealException>(() => Authority.SignRequest(home, Csr("Desk‮", k), "Desk‮", 100, now), "invisible"));
@@ -586,7 +602,7 @@ if (!OperatingSystem.IsWindows())
 // finding 8: the command line does not lie by omission
 {
     var cliTrust = Path.Combine(tempRoot, "cli-company", "trust");
-    var cliSealed = Path.Combine(files, "cli.sealed.txt");
+    var cliSealed = Path.Combine(files, "cli.txt.sealed.zip");
     var caFp = Crypto.Sha256Hex(caCert);
     Expect("59 an unknown option is refused instead of swallowing the next word", Cli("check", cliSealed, "--trsut", "/bin/ls", "--trust", cliTrust).Code == 2);
     Expect("59b --system together with --trust is refused", Cli("check", cliSealed, "--system", "--trust", cliTrust, "--pin-root", caFp).Code == 2);
@@ -632,12 +648,12 @@ if (!OperatingSystem.IsWindows())
     {
         var secret = Path.Combine(files, "secret.txt"); File.WriteAllText(secret, "private"); File.SetUnixFileMode(secret, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         var victim = Path.Combine(files, "victim.txt"); File.WriteAllText(victim, "keep me");
-        var secretOut = Path.Combine(files, "secret.out.txt");
+        var secretOut = Path.Combine(files, "secret.out.zip");
         File.CreateSymbolicLink(secretOut + ".part", victim);
         Sealer.Seal(secret, leasing, Fields3(), secretOut);
         Expect("63 a link planted at the old temporary name is not followed", File.ReadAllText(victim) == "keep me");
         Expect("63b the sealed copy of a private file stays private", (File.GetUnixFileMode(secretOut) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)) == 0);
-        Expect("63c no temporary file is left behind", Directory.GetFiles(files, "secret.out.txt.*.part").Length == 0);
+        Expect("63c no temporary file is left behind", Directory.GetFiles(files, "secret.out.zip.*.part").Length == 0);
     }
     Expect("64 a name with several parts in one place does not crash the reader", Names.Parts(new X500DistinguishedName("CN=Bob+OU=Sales, O=Acme")).Organisation == "Acme");
     {
@@ -673,8 +689,8 @@ if (!OperatingSystem.IsWindows())
     Expect("70 files that were only just saved are left alone until they have sat still", bxStill.Handled == 0 && bxStill.Waiting == 2, $"{bxStill}");
     var bxReport = Boxes.RunSealBoxOnce(bxHome, sealBox, Time.Now().AddSeconds(10), TimeSpan.Zero);
     Expect("70b dropping files seals them with no command: two sealed, no problems", bxReport.Handled == 2 && bxReport.Problems == 0, $"{bxReport}");
-    var sealedA = Path.Combine(sealBox, "Sealed", "Front of 12 Example St.sealed.txt");
-    var sealedB = Path.Combine(sealBox, "Sealed", "Finance team", "Quarter report.sealed.txt");
+    var sealedA = Path.Combine(sealBox, "Sealed", "Front of 12 Example St.txt.sealed.zip");
+    var sealedB = Path.Combine(sealBox, "Sealed", "Finance team", "Quarter report.txt.sealed.zip");
     var bxA = Full(sealedA, bxHome.Trust);
     var bxB = Full(sealedB, bxHome.Trust);
     Expect("70c the sealed copies check out, with fields taken from the box and the file name",
@@ -730,10 +746,10 @@ if (!OperatingSystem.IsWindows())
     File.WriteAllText(Path.Combine(cliBox, "Drop here", "Via the command line.txt"), "cli bytes");
     var runOnce = Cli("seal-box", "run", "--folder", cliBox, "--once", "--settle", "0", "--home", bxHome.Root);
     Expect("74 the command line sets up and runs a seal box once", setup.Code == 0 && runOnce.Code == 0 && runOnce.Out.Contains("Handled 1")
-        && File.Exists(Path.Combine(cliBox, "Sealed", "Via the command line.sealed.txt")), setup.Err + runOnce.Out + runOnce.Err);
+        && File.Exists(Path.Combine(cliBox, "Sealed", "Via the command line.txt.sealed.zip")), setup.Err + runOnce.Out + runOnce.Err);
     var cliCheckBox = Path.Combine(tempRoot, "cli check box");
     Cli("check-box", "setup", "--folder", cliCheckBox, "--trust", bxHome.Trust, "--home", bxHome.Root);
-    File.Copy(Path.Combine(cliBox, "Sealed", "Via the command line.sealed.txt"), Path.Combine(cliCheckBox, "Incoming", "arrived.txt"));
+    File.Copy(Path.Combine(cliBox, "Sealed", "Via the command line.txt.sealed.zip"), Path.Combine(cliCheckBox, "Incoming", "arrived.txt"));
     var checkOnce = Cli("check-box", "run", "--folder", cliCheckBox, "--once", "--settle", "0", "--home", bxHome.Root);
     Expect("74b the command line runs a check box once", checkOnce.Code == 0 && File.Exists(Path.Combine(cliCheckBox, "Verified", "arrived.txt")), checkOnce.Out + checkOnce.Err);
     Expect("74c an unknown option on a box command is refused", Cli("seal-box", "run", "--folder", cliBox, "--onse", "--home", bxHome.Root).Code == 2);
@@ -745,10 +761,13 @@ if (!OperatingSystem.IsWindows())
     var auto = Cli("seal-box", "autostart", "--folder", cliBox, "--home", bxHome.Root);
     Expect("75c autostart only shows what it would write unless asked to install", auto.Code == 0 && auto.Out.Contains("Add --install") && !auto.Out.Contains("Wrote"));
 }
+}   // part 1
+
 
 // ===================================================================================================
 // Seamless setup: a company share, one command per department, one command to approve, trust that updates itself.
 // ===================================================================================================
+if (Part(2))
 {
     var stItHome = Path.Combine(tempRoot, "st-it-home");
     var stDeptHome = Path.Combine(tempRoot, "st-dept-home");
@@ -806,7 +825,7 @@ if (!OperatingSystem.IsWindows())
     var stSealed = Boxes.RunSealBoxOnce(stDept, stSealBox, Time.Now().AddSeconds(10), TimeSpan.Zero);
     Expect("84 the department's box installs the certificate by itself and seals what was waiting", stSealed.Handled == 1 && Department.HasCertificate(stDept, "Marketing Department")
         && File.ReadAllText(Path.Combine(stSealBox, "log.txt")).Contains("CERTIFICATE INSTALLED"), $"{stSealed}");
-    var stSealedFile = Path.Combine(stSealBox, "Sealed", "Saved before approval.sealed.txt");
+    var stSealedFile = Path.Combine(stSealBox, "Sealed", "Saved before approval.txt.sealed.zip");
     Expect("84b the sealed copy checks out against the company's own trust folder", Full(stSealedFile, Path.Combine(stCheckBox, "trust")).Ok);
 
     // someone swaps the authority on the share for their own
@@ -832,6 +851,7 @@ if (!OperatingSystem.IsWindows())
 // ===================================================================================================
 // On screen messages: one short message per batch, with a setting for each box.
 // ===================================================================================================
+if (Part(2))
 {
     var nSent = new List<(string Title, string Message)>();
     Func<string, string, string> nCatch = (t, m) => { nSent.Add((t, m)); return ""; };
@@ -892,9 +912,9 @@ if (!OperatingSystem.IsWindows())
     var nSealReport = Boxes.RunSealBoxOnce(nHome, nBox, Time.Now().AddSeconds(10), TimeSpan.Zero);
     nSent.Clear();
     Boxes.Announce(nSealReport, Boxes.NotifyMode(nBox), nCatch);
-    Expect("91c three files sealed in one pass give one message that names the first two", nSealReport.Handled == 3 && nSent.Count == 1 && nSent[0].Message == "Sealed a.txt. Sealed b.txt. And 1 more.", nSent.Count > 0 ? nSent[0].Message : "");
+    Expect("91c three files sealed in one pass give one message that names the first two", nSealReport.Handled == 3 && nSent.Count == 1 && nSent[0].Message == "Sealed a.txt in a ZIP. Sealed b.txt in a ZIP. And 1 more.", nSent.Count > 0 ? nSent[0].Message : "");
     File.WriteAllText(Path.Combine(nBox, "Drop here", "plain.txt"), "x");
-    File.Copy(Path.Combine(nBox, "Sealed", "a.sealed.txt"), Path.Combine(nBox, "Drop here", "twice.txt"));
+    File.Copy(Path.Combine(nBox, "Sealed", "a.txt.sealed.zip"), Path.Combine(nBox, "Drop here", "twice.txt"));
     var nSealReport2 = Boxes.RunSealBoxOnce(nHome, nBox, Time.Now().AddSeconds(10), TimeSpan.Zero);
     Expect("91d a file that cannot be sealed makes an alert that says why", nSealReport2.Problems == 1 && nSealReport2.Notes!.Any(n => n.Alert && n.Text.Contains("twice.txt") && n.Text.Contains("already carries a seal")), string.Join(" | ", nSealReport2.Notes!.Select(n => n.Text)));
 
@@ -941,6 +961,7 @@ if (!OperatingSystem.IsWindows())
 // ===================================================================================================
 // The check box also watches Downloads and other folders: only files that carry a seal are judged.
 // ===================================================================================================
+if (Part(2))
 {
     var iHome = NewCompany("inspect-co");
     var iDept = MakeDepartment(iHome, "Marketing Department");
@@ -1127,6 +1148,7 @@ if (!OperatingSystem.IsWindows())
 // ===================================================================================================
 // One command sets up Downloads watching; running it again must never forget who to trust; uninstall takes it all away.
 // ===================================================================================================
+if (Part(2))
 {
     var uIt = new Home(Path.Combine(tempRoot, "u-it-home"));
     var uDeptRoot = Path.Combine(tempRoot, "u-dept-home");
@@ -1186,6 +1208,7 @@ if (!OperatingSystem.IsWindows())
 // ===================================================================================================
 // Login items: a name that is unique for each folder, install and removal that leave nothing behind.
 // ===================================================================================================
+if (Part(2))
 {
     var lA = Boxes.LoginItemTarget("seal-box", Path.Combine(tempRoot, "one", "Seal box"));
     var lB = Boxes.LoginItemTarget("seal-box", Path.Combine(tempRoot, "two", "Seal box"));
@@ -1250,6 +1273,7 @@ if (!OperatingSystem.IsWindows())
 // ===================================================================================================
 // The review before the public release: every hole it found became a test.
 // ===================================================================================================
+if (Part(3))
 {
     var hHome = NewCompany("hardening");
     var hDept = MakeDepartment(hHome, "Marketing Department");
@@ -1476,7 +1500,7 @@ if (!OperatingSystem.IsWindows())
         Boxes.BoxReport lnr;
         try { lnr = Boxes.RunSealBoxOnce(hHome, lBoxName, Time.Now().AddSeconds(10), TimeSpan.Zero); }
         catch (Exception e) { lnr = new Boxes.BoxReport(-1, -1, -1); Console.WriteLine("  threw " + e.GetType().Name + ": " + e.Message); }
-        Expect("110t a file name too long to seal goes to Problems and the next file is still sealed", lnr.Handled == 1 && lnr.Problems == 1 && File.Exists(Path.Combine(lBoxName, "Sealed", "ok.sealed.txt")), $"{lnr} drop=[{string.Join('|', Directory.GetFiles(Path.Combine(lBoxName, "Drop here")).Select(f => Path.GetFileName(f).Length))}] problems=[{string.Join('|', Directory.GetFiles(Path.Combine(lBoxName, "Problems")).Select(f => Path.GetFileName(f).Length))}] log={(File.Exists(Path.Combine(lBoxName, "log.txt")) ? File.ReadAllText(Path.Combine(lBoxName, "log.txt")) : "-")}");
+        Expect("110t a file name too long to seal goes to Problems and the next file is still sealed", lnr.Handled == 1 && lnr.Problems == 1 && File.Exists(Path.Combine(lBoxName, "Sealed", "ok.txt.sealed.zip")), $"{lnr} drop=[{string.Join('|', Directory.GetFiles(Path.Combine(lBoxName, "Drop here")).Select(f => Path.GetFileName(f).Length))}] problems=[{string.Join('|', Directory.GetFiles(Path.Combine(lBoxName, "Problems")).Select(f => Path.GetFileName(f).Length))}] log={(File.Exists(Path.Combine(lBoxName, "log.txt")) ? File.ReadAllText(Path.Combine(lBoxName, "log.txt")) : "-")}");
         Expect("110u no temporary file is left in Sealed", Directory.GetFiles(Path.Combine(lBoxName, "Sealed"), ".*.part").Length == 0);
     }
     {
@@ -1657,10 +1681,11 @@ if (!OperatingSystem.IsWindows())
     Expect("112 a name with a letter that draws nothing is refused", Throws<SealException>(() => Names.CleanStrict("MarketingㅤDepartment", "name")) && Throws<SealException>(() => Names.CleanStrict("Fina⠀nce", "name")));
     Expect("112b a mark with no letter under it, and a pile of marks, are refused", Throws<SealException>(() => Names.CleanStrict("́Marketing", "name")) && Throws<SealException>(() => Names.CleanStrict("Mar ́keting", "name"))
         && Throws<SealException>(() => Names.CleanStrict("Má̂̃̄rketing", "name")));
-    Expect("112c ordinary accents still work", Names.CleanStrict("Département Café", "name") == "Département Café" && Names.CleanStrict("Café", "name") == "Café");
+    Expect("112c ordinary accents still work, and come back in the joined form", Names.CleanStrict("D\u00E9partement Caf\u00E9", "name") == "D\u00E9partement Caf\u00E9" && Names.CleanStrict("Cafe\u0301", "name") == "Caf\u00E9");
 }
 
 // ---------------------------------------------------------------------- dates people read are in the computer's own time zone
+if (Part(2))
 {
     TimeZoneInfo? toronto = null;
     foreach (var id in new[] { "America/Toronto", "Eastern Standard Time" })
@@ -1704,6 +1729,7 @@ if (!OperatingSystem.IsWindows())
 // ===================================================================================================
 // Windows has no "start it again if it stops" for a Startup file, so the login item starts a supervisor that does it.
 // ===================================================================================================
+if (Part(4))
 {
     var sFolder = Path.Combine(tempRoot, "supervised box"); Directory.CreateDirectory(sFolder);
     var sLog = Path.Combine(sFolder, "log.txt");
@@ -2011,6 +2037,35 @@ if (!OperatingSystem.IsWindows())
 }
 
 static bool Release(IDisposable d) { d.Dispose(); return true; }
+
+// ===================================================================================================
+// Content records: recognising a copy that lost its seal (ContentTests.cs).
+// ===================================================================================================
+if (Part(6))
+{
+    // The reader for pictures and PDF files exists only on a Mac, and package.sh (or swiftc, see README) puts it beside the program.
+    if (File.Exists(SonsetSeal.Content.ContentReader.HelperPath)) ContentTests.RunMac(Expect, tempRoot, now, NewCompany, MakeDepartment);
+    else Console.WriteLine("(skipped the picture and PDF tests: the Mac reader is not beside the test program)");
+    var words = ContentTests.Seen.Select(f => f.Headline + " " + f.Explain + " " + f.Limits).ToList();
+    Expect("349 no answer about a picture or a PDF uses the word VERIFIED or a dash", !words.Any(t => t.Contains("VERIFIED") || t.IndexOfAny(['-', '\u2013', '\u2014']) >= 0), words.FirstOrDefault(t => t.Contains('-')) ?? "");
+    ContentTests.Seen.Clear();
+}
+if (Part(5))
+{
+    DeskTests.Run(Expect, tempRoot, now, Cli);   // the answers a window shows (DeskTests.cs)
+    ContentTests.Run(Expect, tempRoot, now, NewCompany, MakeDepartment, Cli);
+    var said = ContentTests.Seen.Select(f => f.Headline + " " + f.Explain + " " + f.Limits).ToList();
+    var fromSource = Path.Combine(tempRoot, "from-source"); Directory.CreateDirectory(fromSource); File.WriteAllText(Path.Combine(fromSource, "sonsetseal.dll"), "");
+    Expect("298c a download that carries the version in its name reads documents too", new[] { "/x/sonsetseal-0.5.0-macos-arm64", "/x/sonsetseal-0.5.0-windows-x64.exe", "/x/sonsetseal (1).exe", "/x/SonsetSeal.exe" }
+        .All(p => SonsetSeal.Content.ContentReader.FindSelf(p, tempRoot) is { First.Length: 0 } s && s.Program == p) && SonsetSeal.Content.ContentReader.FindSelf("/x/sonsetseal-tests", tempRoot) is null);
+    Expect("298b the program finds its second copy installed, from source, and nowhere else", SonsetSeal.Content.ContentReader.FindSelf("/x/sonsetseal", tempRoot) is { Program: "/x/sonsetseal", First.Length: 0 }
+        && SonsetSeal.Content.ContentReader.FindSelf("/x/dotnet", fromSource) is { Program: "/x/dotnet", First.Length: 1 } && SonsetSeal.Content.ContentReader.FindSelf("/x/dotnet", tempRoot) is null && SonsetSeal.Content.ContentReader.FindSelf("/x/other", fromSource) is null);
+    Expect("299 no answer about content uses the word VERIFIED or a dash", said.Count > 30 && !said.Any(t => t.Contains("VERIFIED") || t.IndexOfAny(['-', '\u2013', '\u2014']) >= 0), said.FirstOrDefault(t => t.Contains('-')) ?? "");
+}
+
+if (Part(7)) RenewalTests.Run(Expect, tempRoot, now, !skipStore, Cli, list: true, certificate: false);   // nothing stops because time passed (RenewalTests.cs)
+if (Part(8)) RenewalTests.Run(Expect, tempRoot, now, !skipStore, Cli, list: false, certificate: true);
+if (Part(9)) AuditTests.Run(Expect, tempRoot, now, Cli);   // what the audit of 2026-12-22 found (AuditTests.cs)
 
 // ---------------------------------------------------------------------------------- done
 try { Directory.Delete(tempRoot, true); } catch (IOException) { }

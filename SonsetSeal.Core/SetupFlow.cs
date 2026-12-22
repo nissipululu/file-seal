@@ -33,6 +33,8 @@ public static class SetupFlow
         public string? Notify { get; init; }
         public IReadOnlyList<string>? PinRoots { get; init; }
         public bool TrustOnFirstUse { get; init; }
+        /// <summary>Whether sealed files get a content record in the share, so a copy that lost its seal can be recognised. Null keeps what the box has, or on.</summary>
+        public bool? Records { get; init; }
     }
 
     public static string DefaultBoxFolder() => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Sonset");
@@ -83,7 +85,7 @@ public static class SetupFlow
 
         var sealBox = Path.Combine(box, "Seal box");
         var checkBox = Path.Combine(box, "Check box");
-        Boxes.SetupSealBox(sealBox, new Boxes.SealDefaults(name, o.MadeBy ?? name, o.MadeFor, o.Rights, o.Contact, o.Edits, o.Reference, share, notify, pins));
+        Boxes.SetupSealBox(sealBox, new Boxes.SealDefaults(name, o.MadeBy ?? name, o.MadeFor, o.Rights, o.Contact, o.Edits, o.Reference, share, notify, pins, o.Records));
 
         // The folders the check box watches besides Incoming: what it watched before, what was asked for now, and Downloads unless declined.
         var watch = new List<string>();
@@ -98,6 +100,7 @@ public static class SetupFlow
 
         Boxes.SetupCheckBox(checkBox, null, pins, share, watch, notify);
         Boxes.SyncTrust(checkBox);
+        Desk.RememberBoxes(home, box);
         lines.Add($"Set up the seal box ({sealBox}) and the check box ({checkBox}).");
         lines.Add(watch.Count == 0
             ? "The check box watches only its own 'Incoming' folder (no other folder was added)."
@@ -109,7 +112,7 @@ public static class SetupFlow
             "problems" => "You get a message on the screen only when something needs a look.",
             _ => "You get one short message on the screen for each batch of files."
         });
-        var (installed, installProblem) = Department.TryInstallFromShare(home, name, share, pins);
+        var (installed, installProblem) = Department.TryInstallFromShare(home, name, share, pins, now);
         if (installed) lines.Add("The certificate was already approved and is installed.");
         else if (installProblem != null) lines.Add("The certificate in the share was not installed. " + installProblem);
 
@@ -140,6 +143,9 @@ public static class SetupFlow
         // Login items made for other box folders on this same home (an older setup, a different box folder) go too.
         foreach (var (label, path) in Boxes.LoginItemsFor(home.Root))
             lines.Add(Boxes.RemoveLoginItemAt(label, path));
+        // The issuing department can have a department on the same computer. Taking that one off must never stop the list the whole company depends on.
+        if (Boxes.HasAuthorityHelper(home))
+            lines.Add("The company's authority is on this computer too. Its helper was left running, because every check in the company depends on it. To stop it: sonsetseal authority autostart --remove");
 
         if (department == null && File.Exists(Path.Combine(sealBox, "settings.json")))
         {
