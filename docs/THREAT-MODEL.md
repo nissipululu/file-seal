@@ -145,7 +145,7 @@ The authority's secret key is a plain owner only file. It isn't protected by a p
 
 A new checking computer has no memory of older lists. The protection against putting back an older list of withdrawn certificates starts from the first list a computer sees.
 
-Windows is less tested than the Mac. Version 0.4.1 ran the whole flow on Windows 11 for Arm in a virtual machine, and all its automated checks passed there. 0.5.0 has not been run on Windows yet, and no version has been tried on a physical Windows computer. A box that stops on Windows is started again by a small supervisor that the Startup file runs. If someone ends the supervisor itself by hand, the box keeps running but is not restarted until the next sign in. The program is not signed, so Windows may warn about an unknown publisher until IT allows it by its fingerprint.
+Windows is less tested than the Mac. Version 0.4.1 ran the whole flow on Windows 11 for Arm in a virtual machine, and all its automated checks passed there. Neither 0.5.0 nor 0.5.1 has been run on Windows yet, and no version has been tried on a physical Windows computer. A box that stops on Windows is started again by a small supervisor that the Startup file runs. If someone ends the supervisor itself by hand, the box keeps running but is not restarted until the next sign in. The program is not signed, so Windows may warn about an unknown publisher until IT allows it by its fingerprint.
 
 Releases aren't code signed or notarized yet. Check them against `SHA256SUMS`, or build from source.
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.1
+
+The Mac app has a new look. Sealing and checking work the same as in 0.5.0, and computers on 0.5.0 and 0.5.1 work together, so you can update them in any order.
+
+- When you check one file, the answer now stands on its own coloured panel in large type, with the file name, the reason and the next step. The proof is underneath.
+- Each screen has one main button. Everything else you can do there is plain text beside it.
+- In a list, a file you click opens inside its own card and shows the whole reason. Only the files that failed or couldn't be checked get a solid red badge.
+- The area where you drop files fills the free space in the window.
+- The hint in an empty field is darker, so it's easier to read.
+- The tests no longer count the folder they run in as something left behind.
+- Not run on Windows yet, like 0.5.0. The Windows program differs from 0.5.0 only in its version number.
+
 ## 0.5.0
 
 A copy that lost its seal can now often be recognised, the Mac has an app, and the company's list renews itself while the person who set it up signs in on IT's computer at least once in 30 days.

@@ -93,6 +93,9 @@ PDF, Word, Excel, pictures, sound and video carry the seal at their own end and 
 would be damaged by that, so they are sealed inside an ordinary ZIP: Report.csv becomes Report.csv.sealed.zip. The file inside is
 untouched. Check the ZIP first, then open it. A file taken out of the ZIP carries no seal any more.
 
+UPDATING FROM VERSION 0.5.0
+Only the Mac window looks different. Computers on 0.5.0 and 0.5.1 work together, so update them in any order.
+
 UPDATING FROM VERSION 0.4
 Update the computer that holds the authority first, then the departments. An authority on 0.4 cannot find the request of an updated
 department whose name is not written in plain English letters. Checking computers on 0.4 keep working, also with the new ZIP files.

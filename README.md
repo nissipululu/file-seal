@@ -55,13 +55,13 @@ A record holds a fingerprint of each line of text. Someone who can read the shar
 
 ## Status
 
-Version 0.5.0. It adds content records, the Mac app, a list and certificates that are renewed in time, a copy of the authority, and a way to keep a lost computer's earlier files good. 0.4.1 added the Windows restart.
+Version 0.5.1. It gives the Mac app a new look. 0.5.0 added content records, the Mac app, a list and certificates that are renewed in time, a copy of the authority, and a way to keep a lost computer's earlier files good. 0.4.1 added the Windows restart.
 
 | Part | State |
 | --- | --- |
 | Sealing, checking, the company authority, withdrawing a department | Works. The automated checks in this repository cover it. |
 | macOS on Apple silicon, with the Keychain and login items | Tried by hand on a real Mac from start to finish. |
-| Windows | Version 0.4.1 ran the whole flow on Windows 11 for Arm in a virtual machine (the x64 program under emulation): key in the Windows certificate store (it can't be exported), start at sign in, sealing, checking, the Downloads watch, the on screen message, withdrawing and removal. All the automated checks of that version, including the key store ones, passed there. 0.5.0 has not been run on Windows yet. A box that stops (a crash, or someone ending it) is started again by itself by a small supervisor that the Startup file runs. Not tried on a physical Windows computer. The program isn't signed. Windows Defender raised nothing in the lab and no SmartScreen warning appeared, but that was a virtual machine, so a real PC may warn about an unknown publisher until IT allows the file by its fingerprint. |
+| Windows | Version 0.4.1 ran the whole flow on Windows 11 for Arm in a virtual machine (the x64 program under emulation): key in the Windows certificate store (it can't be exported), start at sign in, sealing, checking, the Downloads watch, the on screen message, withdrawing and removal. All the automated checks of that version, including the key store ones, passed there. Neither 0.5.0 nor 0.5.1 has been run on Windows yet. A box that stops (a crash, or someone ending it) is started again by itself by a small supervisor that the Startup file runs. Not tried on a physical Windows computer. The program isn't signed. Windows Defender raised nothing in the lab and no SmartScreen warning appeared, but that was a virtual machine, so a real PC may warn about an unknown publisher until IT allows the file by its fingerprint. |
 | Renewing the list and the certificates | The automated checks run it with the date moved forward, through two yearly renewals. The helper also ran as a real login item on a Mac: macOS started it, and started it again after it was ended by force. Nobody signed out and in again for that test. No company has lived through a real year of it yet, and it hasn't been run on Windows. |
 | Linux | The library builds. There is no protected key store or login item for Linux, so use `--key-file`. |
 | A company that already runs Microsoft AD CS (`seal --store-cert`, `check --system`) | Written, not tried against a real AD CS. |

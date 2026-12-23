@@ -1,7 +1,7 @@
 <Project>
   <!-- Settings shared by every project. A build from the same source gives the same file, whoever builds it and wherever. -->
   <PropertyGroup>
-    <Version>0.5.0</Version>
+    <Version>0.5.1</Version>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
     <!-- Without these two, a build inside a git clone writes the commit id into the program, and it no longer matches a build from the downloaded source. -->
